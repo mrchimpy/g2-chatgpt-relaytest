@@ -2,7 +2,7 @@
 
 This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID and loopback protocol are unchanged.
 
-Versions: Even Hub plugin 0.5.8; Android companion 0.5.3 (versionCode 20).
+Versions: Even Hub plugin 0.5.9; Android companion 0.5.3 (versionCode 20).
 
 ## GitHub Actions
 
@@ -12,7 +12,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.8 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.9 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
 
 ## Local build
 
@@ -74,6 +74,12 @@ Install plugin 0.5.7 with Android companion 0.5.3. No extra dependencies, protoc
 Resumed activity now needs 200 ms of consecutive 20 ms audio windows at or above the stronger speech threshold (the greater of -44 dBFS and the adaptive background floor plus 12 dB). Short loud events pause the six-second countdown without discarding already observed quiet audio; weaker events below the speech threshold do not reset it. While a possible speech onset is being evaluated, automatic submission is suppressed. Confirmed resumed speech resets the entire countdown. Missing audio still resets the quiet interval and pending onset evidence.
 
 This is a tuning change to the existing energy detector, not voice classification: a breath that is loud enough and lasts at least 200 ms may still reset the timer, and very quiet or intermittent speech may not qualify. Test normal and deep breathing, short words, and resumed speech near the deadline on actual hardware. All launch, manual override, timeout and held follow-up behaviors remain unchanged. Install only the 0.5.8 EHPK with the existing Android 0.5.3 companion.
+
+## Restore resumed-speech sensitivity (plugin 0.5.9)
+
+Restore the v0.5.7 adaptive reset threshold (greater of -48 dBFS and noise floor plus 8 dB) while retaining the v0.5.8 requirement for 200 ms of consecutive qualifying windows. Initial speech detection stays at the greater of -44 dBFS and noise floor plus 12 dB. This isolates reset-threshold sensitivity after device testing showed the v0.5.8 threshold could show a countdown during speech.
+
+The six-second silence window, countdown presentation, audio forwarding, brief-noise handling, and manual controls are unchanged. Synthetic PCM tests cover softer sustained speech, brief softer sounds, the unchanged initial gate, and below-threshold background audio. Install the 0.5.9 EHPK with Android companion 0.5.3. Validate conversational speech and breathing on G2 hardware before further tuning.
 
 ## Validation
 

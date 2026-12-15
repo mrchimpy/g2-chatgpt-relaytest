@@ -724,13 +724,16 @@ test('a brief loud breath pauses but does not reset the six-second countdown', a
   assert.equal(f.sent('stop').length, 1)
 })
 
-test('energy above the old quiet threshold but below -44 dBFS does not reset the countdown', async t => {
+test('softer resumed speech between -48 and -44 dBFS resets after 200 ms', async t => {
   const f = await fixture(t)
   await f.ready()
   await feed(f, 3500, 400)
   await feed(f, 50, 5500)
   // Sine amplitude 230 corresponds to approximately -46.1 dBFS RMS.
-  await feed(f, 230, 500)
+  await feed(f, 230, 200)
+  await feed(f, 50, 5900)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 50, 100)
   assert.equal(f.sent('stop').length, 1)
 })
 
@@ -797,5 +800,38 @@ test('a transport gap clears tentative speech resumption evidence', async t => {
   await feed(f, 50, 5900)
   assert.equal(f.sent('stop').length, 0)
   await feed(f, 50, 100)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('a brief softer sound above -48 dBFS still cannot reset the countdown', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 3500, 400)
+  await feed(f, 50, 5500)
+  await feed(f, 230, 180)
+  await feed(f, 50, 480)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 50, 20)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('the initial speech gate remains at -44 dBFS', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 230, 500)
+  await feed(f, 50, 6500)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 3500, 400)
+  await feed(f, 50, 6000)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('activity below -48 dBFS does not reset an armed countdown', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 3500, 400)
+  await feed(f, 50, 5500)
+  // Amplitude 150 is about -49.8 dBFS RMS.
+  await feed(f, 150, 500)
   assert.equal(f.sent('stop').length, 1)
 })

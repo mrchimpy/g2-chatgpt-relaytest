@@ -694,6 +694,7 @@ const PCM_GAP_MS = 500
 const SPEECH_ARM_MS = 200
 const SPEECH_RESUME_MS = 200
 const MIN_SPEECH_DBFS = -44
+const MIN_RESUME_DBFS = -48
 
 class LaunchSilenceDetector {
   private noiseDb = -58
@@ -757,11 +758,12 @@ class LaunchSilenceDetector {
       const db = 10 * Math.log10(variance)
       this.resetWindow()
 
-      // Keep the adaptive floor conservative. Both onset and resumption
-      // require the stronger threshold; lower background energy alone must
-      // not reset an armed countdown.
+      // Keep the original speech-onset threshold. Restore the more
+      // sensitive v0.5.7 threshold for resumed speech, but retain the
+      // 200 ms consecutive-window requirement introduced in v0.5.8.
       const speechDb = Math.max(MIN_SPEECH_DBFS, this.noiseDb + 12)
-      const backgroundDb = Math.max(-48, this.noiseDb + 8)
+      const resumeDb = Math.max(MIN_RESUME_DBFS, this.noiseDb + 8)
+      const backgroundDb = resumeDb
       if (db < backgroundDb || (!this.armed && db < speechDb)) {
         const target = Math.max(-80, Math.min(-35, db))
         this.noiseDb += (target - this.noiseDb) * (target < this.noiseDb ? 0.05 : 0.015)
@@ -775,7 +777,7 @@ class LaunchSilenceDetector {
         continue
       }
 
-      if (db >= speechDb) {
+      if (db >= resumeDb) {
         // A breath, click or other brief loud event pauses the countdown,
         // but only 200 ms of consecutive qualifying windows resets it.
         // Do not submit while a possible speech onset is being evaluated.
