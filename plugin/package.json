@@ -1,7 +1,7 @@
 {
   "name": "g2-chatgpt-relay-plugin",
   "private": true,
-  "version": "0.5.4",
+  "version": "0.5.5",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -23,3 +23,4 @@
     "vite": "^8.3.6"
   }
 }
+

@@ -1,0 +1,447 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+import { createContext, Script } from 'node:vm'
+
+// Run the actual plugin against an in-memory Even bridge and WebSocket. Only
+// the SDK import is substituted; startup, message handling, and gestures are
+// the production implementation. Node 24 supplies the TypeScript transform.
+const source = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8')
+const sdkImport = /import\s*\{([\s\S]*?)\}\s*from\s*['"]@evenrealities\/even_hub_sdk['"]\s*;?/
+if (!sdkImport.test(source)) throw new Error('Test harness could not locate the Even SDK import')
+const executable = stripTypeScriptTypes(source.replace(sdkImport, 'const {$1} = sdk\n'), { mode: 'transform' })
+
+const GESTURE = {
+  tap: 0,
+  up: 1,
+  down: 2,
+  double: 3,
+  foregroundEnter: 4,
+  foregroundExit: 5,
+  hold: 9,
+  release: 10,
+}
+const HISTORY = { t: 'history', why: 'asked', chat: 'live-chat', title: 'Live chat', turns: [] }
+
+async function fixture(t, { cache = null, startupResult = 0, microphoneResult = true } = {}) {
+  let now = 1000
+  let nextTimer = 1
+  let eventHandler
+  let currentPage
+  let deferNextStop = false
+  let releaseStop = null
+  const timers = new Map()
+  const events = []
+  const microphones = []
+  const messages = []
+  const frames = []
+  const sockets = []
+  const shutdowns = []
+  const display = new Map()
+
+  const flush = async () => {
+    // Bridge methods resolve asynchronously; drain their short continuation
+    // chains without sleeping or advancing the recording's elapsed time.
+    for (let i = 0; i < 30; i++) await Promise.resolve()
+  }
+  const schedule = (fn, delay = 0, repeat = false, args = []) => {
+    const id = nextTimer++
+    timers.set(id, { fn, due: now + Math.max(0, delay), period: repeat ? Math.max(1, delay) : 0, args })
+    return id
+  }
+  const advance = async ms => {
+    const end = now + ms
+    await flush()
+    for (let executed = 0; ; executed++) {
+      assert.ok(executed < 20000, 'plugin timers must make progress')
+      const next = [...timers.entries()].filter(([, timer]) => timer.due <= end)
+        .sort((a, b) => a[1].due - b[1].due || a[0] - b[0])[0]
+      if (!next) break
+      const [id, timer] = next
+      now = timer.due
+      if (timer.period) timer.due += timer.period
+      else timers.delete(id)
+      timer.fn(...timer.args)
+      await flush()
+    }
+    now = end
+    await flush()
+  }
+  t.after(() => timers.clear())
+
+  class Container {
+    constructor(properties) { Object.assign(this, properties) }
+  }
+  const bridge = {
+    async createStartUpPageContainer(page) {
+      currentPage = page
+      events.push('startup-page')
+      return startupResult
+    },
+    async rebuildPageContainer(page) {
+      currentPage = page
+      events.push('rebuild-page')
+      return true
+    },
+    async textContainerUpgrade(update) {
+      display.set(update.containerName, update.content)
+      return true
+    },
+    onEvenHubEvent(callback) {
+      eventHandler = callback
+      return () => { eventHandler = null }
+    },
+    async getLocalStorage() { return cache === null ? null : JSON.stringify(cache) },
+    async setLocalStorage() { return true },
+    async audioControl(enabled, source) {
+      events.push(enabled ? 'microphone-on' : 'microphone-off')
+      microphones.push({ enabled, source })
+      if (!enabled && deferNextStop) {
+        deferNextStop = false
+        return new Promise(resolve => { releaseStop = resolve })
+      }
+      return enabled ? microphoneResult : true
+    },
+    async shutDownPageContainer(mode) {
+      events.push('shutdown')
+      shutdowns.push(mode)
+      return true
+    },
+  }
+  class Socket {
+    static OPEN = 1
+    static CONNECTING = 0
+    static CLOSED = 3
+    readyState = Socket.CONNECTING
+    constructor(url) {
+      this.url = url
+      sockets.push(this)
+    }
+    send(data) {
+      assert.equal(this.readyState, Socket.OPEN, 'commands require an open connection')
+      if (typeof data === 'string') messages.push(JSON.parse(data))
+      else frames.push(Array.from(data))
+    }
+    open() {
+      this.readyState = Socket.OPEN
+      this.onopen?.({})
+    }
+    receive(message) { this.onmessage?.({ data: JSON.stringify(message) }) }
+    close() {
+      this.readyState = Socket.CLOSED
+      this.onclose?.({ code: 1006 })
+    }
+  }
+  const sdk = {
+    waitForEvenAppBridge: async () => bridge,
+    TextContainerProperty: Container,
+    ListContainerProperty: Container,
+    ListItemContainerProperty: Container,
+    CreateStartUpPageContainer: Container,
+    RebuildPageContainer: Container,
+    TextContainerUpgrade: Container,
+    AudioInputSource: { Glasses: 0, Phone: 1 },
+    OsEventTypeList: {
+      CLICK_EVENT: GESTURE.tap,
+      DOUBLE_CLICK_EVENT: GESTURE.double,
+      LONG_PRESS_EVENT: GESTURE.hold,
+      LONG_PRESS_RELEASE_EVENT: GESTURE.release,
+      SCROLL_TOP_EVENT: GESTURE.up,
+      SCROLL_BOTTOM_EVENT: GESTURE.down,
+      FOREGROUND_ENTER_EVENT: GESTURE.foregroundEnter,
+      FOREGROUND_EXIT_EVENT: GESTURE.foregroundExit,
+    },
+  }
+  const context = createContext({
+    sdk,
+    URL,
+    location: { href: 'http://plugin.test/' },
+    performance: { now: () => now },
+    WebSocket: Socket,
+    console: { debug() {}, log() {}, warn() {}, error() {} },
+    setTimeout: (fn, delay, ...args) => schedule(fn, delay, false, args),
+    setInterval: (fn, delay, ...args) => schedule(fn, delay, true, args),
+    clearTimeout: id => timers.delete(id),
+    clearInterval: id => timers.delete(id),
+  })
+  await new Script(`(async () => {\n${executable}\n})()`, { filename: 'plugin-main.js' }).runInContext(context)
+  await flush()
+
+  const currentSocket = () => sockets.at(-1)
+  const open = async () => { currentSocket().open(); await flush() }
+  const receive = async message => { currentSocket().receive(message); await flush() }
+  const gesture = async type => { eventHandler({ sysEvent: { eventType: type } }); await flush() }
+  const select = async index => { eventHandler({ listEvent: { currentSelectItemIndex: index } }); await flush() }
+  const ready = async ({ listening = true, history = HISTORY } = {}) => {
+    await open()
+    await receive({ t: 'peer', page: true, glasses: true })
+    await receive(history)
+    if (listening) await receive({ t: 'status', s: 'listening' })
+  }
+  return {
+    events, microphones, frames, shutdowns, sockets, display,
+    sent: type => messages.filter(message => message.t === type),
+    open, receive, gesture, select, ready, advance,
+    async disconnect() { currentSocket().close(); await flush() },
+    deferMicrophoneStop() { deferNextStop = true },
+    async releaseMicrophoneStop() {
+      assert.ok(releaseStop, 'the microphone stop must be waiting')
+      releaseStop(true)
+      releaseStop = null
+      await flush()
+    },
+    async audio(bytes = [1, 0, 2, 0]) {
+      eventHandler({ audioEvent: { audioPcm: new Uint8Array(bytes) } })
+      await flush()
+    },
+    menuOpen: () => !!currentPage?.listObject?.length,
+  }
+}
+
+test('launch waits for the live conversation instead of recording against cached history', async t => {
+  const f = await fixture(t, { cache: { chat: 'stale-chat', title: 'Cached chat', turns: [{ user: 'Cached question', reply: 'Cached answer', done: true }] } })
+  assert.deepEqual(f.events, ['startup-page'])
+  await f.open()
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.advance(500)
+  assert.equal(f.sent('start').length, 0)
+  assert.equal(f.microphones.length, 0)
+  assert.equal(f.sent('get-history').length, 1)
+
+  await f.receive(HISTORY)
+  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: 'live-chat' }])
+  assert.deepEqual(f.microphones, [{ enabled: true, source: 0 }])
+  assert.ok(f.events.indexOf('startup-page') < f.events.indexOf('microphone-on'))
+  await f.advance(250)
+  assert.equal(f.display.get('hint'), 'Tap: send · 2 taps: cancel')
+})
+
+test('live history arriving before the page peer still starts once, including a new chat', async t => {
+  const f = await fixture(t)
+  await f.open()
+  await f.receive({ ...HISTORY, chat: null })
+  assert.equal(f.sent('start').length, 0)
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.receive({ ...HISTORY, chat: null })
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: null }])
+  assert.equal(f.microphones.filter(call => call.enabled).length, 1)
+})
+
+test('a failed startup-page creation cannot trigger automatic microphone capture', async t => {
+  const f = await fixture(t, { startupResult: 1 })
+  await f.ready()
+  assert.equal(f.sent('start').length, 0)
+  assert.equal(f.microphones.length, 0)
+})
+
+test('launch hold and release cannot steal or terminate the initial recording', async t => {
+  const f = await fixture(t)
+  await f.open()
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.gesture(GESTURE.hold)
+  await f.advance(1000)
+  await f.gesture(GESTURE.release)
+  assert.equal(f.sent('start').length, 0)
+  assert.equal(f.sent('stop').length, 0)
+
+  await f.receive(HISTORY)
+  await f.gesture(GESTURE.hold)
+  await f.gesture(GESTURE.release)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.advance(1000)
+  await f.gesture(GESTURE.hold)
+  await f.gesture(GESTURE.release)
+  assert.equal(f.sent('start').length, 1)
+  assert.equal(f.sent('stop').length, 0)
+  assert.equal(f.sent('cancel').length, 0)
+  assert.equal(f.microphones.filter(call => !call.enabled).length, 0)
+})
+
+for (const listening of [false, true]) {
+  test(`single tap submits the automatic turn while ${listening ? 'listening' : 'preparing dictation'}`, async t => {
+    const f = await fixture(t)
+    await f.ready({ listening })
+    await f.audio()
+    await f.advance(1000)
+    await f.gesture(GESTURE.tap)
+    assert.equal(f.sent('stop').length, 1)
+    assert.equal(f.sent('stop')[0].frames, 1)
+    assert.equal(f.sent('stop')[0].talkMs, 1000)
+    assert.deepEqual(f.frames, [[1, 0, 2, 0]])
+    assert.equal(f.sent('cancel').length, 0)
+    assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
+    await f.gesture(GESTURE.release)
+    assert.equal(f.sent('stop').length, 1, 'a later release must not send a second stop')
+  })
+}
+
+test('double tap cancels automatic recording without submitting or rearming on history updates', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await f.advance(1000)
+  await f.gesture(GESTURE.double)
+  assert.equal(f.sent('cancel').length, 1)
+  assert.equal(f.sent('stop').length, 0)
+  assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
+  assert.equal(f.menuOpen(), false)
+  await f.receive(HISTORY)
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.gesture(GESTURE.foregroundEnter)
+  await f.gesture(GESTURE.foregroundExit)
+  assert.equal(f.sent('start').length, 1)
+})
+
+for (const finish of ['cancel', 'reply']) {
+  test(`subsequent hold/release works after the initial ${finish === 'cancel' ? 'cancellation' : 'reply'}`, async t => {
+    const f = await fixture(t)
+    await f.ready()
+    await f.advance(1000)
+    if (finish === 'cancel') await f.gesture(GESTURE.double)
+    else {
+      await f.gesture(GESTURE.tap)
+      await f.receive({ t: 'transcript', text: 'Fixture question' })
+      await f.receive({ t: 'reply', n: 1, text: 'Fixture answer', done: true, chat: 'live-chat' })
+    }
+    await f.receive(HISTORY)
+    const earlierStops = f.sent('stop').length
+    await f.gesture(GESTURE.hold)
+    await f.receive({ t: 'status', s: 'listening' })
+    await f.advance(1000)
+    assert.equal(f.display.get('hint'), 'Release: send · 2 taps: cancel')
+    await f.gesture(GESTURE.release)
+    assert.equal(f.sent('start').length, 2)
+    assert.equal(f.sent('stop').length, earlierStops + 1)
+    assert.equal(f.microphones.filter(call => call.enabled).length, 2)
+  })
+}
+
+test('cancel, menu, and Exit during launch prevent a late automatic recording', async t => {
+  const f = await fixture(t)
+  await f.open()
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.gesture(GESTURE.double) // cancel the pending launch recording
+  await f.receive(HISTORY)
+  assert.equal(f.sent('start').length, 0)
+  await f.gesture(GESTURE.double) // open the ordinary menu
+  assert.equal(f.menuOpen(), true)
+  await f.receive(HISTORY)
+  await f.select(0) // Exit remains the first/default item
+  assert.deepEqual(f.shutdowns, [0])
+  await f.receive(HISTORY)
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  assert.equal(f.sent('start').length, 0)
+  assert.equal(f.microphones.length, 0)
+})
+
+test('browsing the conversation before readiness cancels the pending launch recording', async t => {
+  const f = await fixture(t)
+  await f.open()
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.gesture(GESTURE.up)
+  await f.receive(HISTORY)
+  assert.equal(f.sent('start').length, 0)
+  assert.equal(f.microphones.length, 0)
+})
+
+test('a reconnect does not turn a pending launch into an unexpected recording', async t => {
+  const f = await fixture(t)
+  await f.open()
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.disconnect()
+  await f.advance(1000)
+  assert.equal(f.sockets.length, 2)
+  await f.ready()
+  assert.equal(f.sent('start').length, 0)
+  assert.equal(f.microphones.length, 0)
+})
+
+test('losing the browser during automatic recording stops capture and does not restart it', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await f.receive({ t: 'peer', page: false, glasses: true })
+  assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.receive(HISTORY)
+  assert.equal(f.sent('start').length, 1)
+  assert.equal(f.microphones.filter(call => call.enabled).length, 1)
+})
+
+test('a browser error before initial sync disarms automatic recording', async t => {
+  const f = await fixture(t)
+  await f.open()
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.receive({ t: 'status', s: 'error', error: 'reply still in progress' })
+  await f.receive(HISTORY)
+  assert.equal(f.sent('start').length, 0)
+  assert.equal(f.microphones.filter(call => call.enabled).length, 0)
+})
+
+test('a refused automatic turn is not retried when the browser resynchronizes', async t => {
+  const f = await fixture(t)
+  await f.ready({ listening: false })
+  await f.receive({ t: 'status', s: 'error', error: 'page shows another chat' })
+  await f.receive({ ...HISTORY, why: 'resync', chat: 'other-chat' })
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  assert.equal(f.sent('start').length, 1)
+  assert.equal(f.microphones.filter(call => call.enabled).length, 1)
+})
+
+test('a rejected microphone start is not retried by later history messages', async t => {
+  const f = await fixture(t, { microphoneResult: false })
+  await f.ready({ listening: false })
+  assert.equal(f.sent('cancel').length, 1)
+  await f.receive(HISTORY)
+  assert.equal(f.sent('start').length, 1)
+  assert.equal(f.microphones.filter(call => call.enabled).length, 1)
+})
+
+test('the time limit cancels an unattended launch but still submits a later held turn', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await f.advance(60_600)
+  assert.equal(f.sent('cancel').length, 1)
+  assert.equal(f.sent('stop').length, 0)
+  assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
+
+  await f.gesture(GESTURE.hold)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.advance(60_600)
+  assert.equal(f.sent('start').length, 2)
+  assert.equal(f.sent('cancel').length, 1)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+for (const interruption of ['browser error', 'page disconnect', 'socket disconnect']) {
+  test(`${interruption} during microphone shutdown cannot submit a stale turn or prevent resync`, async t => {
+    const f = await fixture(t)
+    await f.ready()
+    await f.advance(1000)
+    f.deferMicrophoneStop()
+    await f.gesture(GESTURE.tap)
+    assert.equal(f.sent('stop').length, 0, 'submission waits for microphone shutdown')
+
+    if (interruption === 'browser error') {
+      await f.receive({ t: 'status', s: 'error', error: 'page shows another chat' })
+    } else if (interruption === 'page disconnect') {
+      await f.receive({ t: 'peer', page: false, glasses: true })
+    } else await f.disconnect()
+    await f.releaseMicrophoneStop()
+    assert.equal(f.sent('stop').length, 0)
+
+    if (interruption === 'socket disconnect') {
+      await f.advance(1000)
+      await f.open()
+    }
+    await f.receive({ t: 'peer', page: true, glasses: true })
+    await f.receive({ ...HISTORY, why: 'resync', chat: 'resynced-chat' })
+    await f.advance(250)
+    assert.equal(f.sent('start').length, 1, 'recovery must not rearm auto-recording')
+    assert.doesNotMatch(f.display.get('status'), /Finishing dictation|Processing|Preparing dictation/)
+    // A fresh sync must restore an idle, manually usable conversation.
+    await f.gesture(GESTURE.hold)
+    assert.deepEqual(f.sent('start').at(-1), { t: 'start', chat: 'resynced-chat' })
+    assert.equal(f.sent('start').length, 2)
+  })
+}

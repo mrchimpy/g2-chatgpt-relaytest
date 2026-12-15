@@ -1,7 +1,9 @@
 // ChatGPT Relay, glasses side (Even Hub plugin): talk to chatgpt.com through
 // the G2 Relay Android app on the same phone, read the whole conversation.
 //
-//   hold          push to talk: talking while the press lasts
+//   open          one automatic recording after the live chat synchronizes
+//   tap           submit the automatic recording
+//   hold          subsequent turns: talk while pressed, release to submit
 //   swipe up/down scroll the conversation by a screen
 //   double tap    menu (while talking: cancel)
 //   menu Exit    close the HUD immediately; first item is selected by default
@@ -11,7 +13,7 @@
 // its own), so a turn never lands in a conversation the glasses don't show.
 // Refresh in the menu asks the page to drop a stuck turn and resend the
 // conversation; if it doesn't answer, the app reloads chatgpt.com.
-// A tap does nothing, except end a talk whose release got lost.
+// A tap also ends a held recording whose release got lost.
 // Leave tap-then-hold to the firmware's native contextual menu.
 //
 // The screen has three text containers: a dim status line, the conversation
@@ -92,7 +94,8 @@ const mainPage = () => ({
   ],
 })
 
-await bridge.createStartUpPageContainer(new CreateStartUpPageContainer(mainPage()))
+const startupResult = await bridge.createStartUpPageContainer(new CreateStartUpPageContainer(mainPage()))
+const startupReady = startupResult === 0 // SDK result code 0 means the HUD was created.
 
 // --- state -------------------------------------------------------------------
 type Phase = 'idle' | 'starting' | 'listening' | 'waiting' | 'replying' | 'done' | 'error'
@@ -124,6 +127,24 @@ const st = {
 }
 
 let closingHud = false
+// This opportunity belongs to a new plugin launch, not reconnects, history
+// updates, or the native contextual menu's foreground events.
+let launchPending = startupReady && !params.get('calib')
+let liveHistoryReceived = false
+let recordingOrigin: 'launch' | 'hold' | null = null
+
+function cancelLaunchStart() {
+  launchPending = false
+}
+
+function maybeStartLaunchRecording() {
+  if (!launchPending || !startupReady || closingHud || st.list || st.phase !== 'idle') return
+  if (st.ws !== 'open' || ws?.readyState !== WebSocket.OPEN || !st.page || !liveHistoryReceived || st.chat === undefined) return
+  // Consume before the async microphone request: a second history/peer event
+  // must not start another turn. Cached history never satisfies this gate.
+  launchPending = false
+  void startTalk('launch')
+}
 
 // --- wrapping ----------------------------------------------------------------
 const wide = (ch: string) => /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦　-〿]/.test(ch)
@@ -269,10 +290,11 @@ function flash(text: string, ms = 2500) {
 function hintLine(): string {
   if (st.list) return 'Swipe: select · Tap: open · 2 taps: back'
   if (st.notice) return st.notice
+  if (launchPending) return 'Starting voice · 2 taps: cancel'
   switch (st.phase) {
     case 'starting':
     case 'listening':
-      return 'Release: send · 2 taps: cancel'
+      return recordingOrigin === 'launch' ? 'Tap: send · 2 taps: cancel' : 'Release: send · 2 taps: cancel'
     case 'waiting':
     case 'replying':
       return 'Swipe: scroll · 2 taps: menu'
@@ -328,6 +350,7 @@ const MENU: ListPage = {
 }
 
 async function openList(page: ListPage) {
+  cancelLaunchStart()
   st.list = page
   await bridge.rebuildPageContainer(
     new RebuildPageContainer({
@@ -461,18 +484,24 @@ let backoff = 1000
 const send = (obj: Record<string, unknown>) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(obj))
 
 function connect() {
+  liveHistoryReceived = false
   ws = new WebSocket(BROKER)
   ws.binaryType = 'arraybuffer'
   ws.onopen = () => {
     backoff = 1000
     st.ws = 'open'
     render()
+    maybeStartLaunchRecording()
   }
   ws.onclose = ev => {
+    cancelLaunchStart()
+    liveHistoryReceived = false
     st.ws = `retry in ${backoff / 1000}s`
     console.debug(`[relay] broker closed ${ev.code}`)
     st.page = false
-    if (st.phase === 'listening' || st.phase === 'starting') void stopTalk(false)
+    // A closed socket cannot deliver cancel. Invalidate the local turn so a
+    // pending microphone-stop call cannot leave us waiting after reconnect.
+    if (busy()) pageLost()
     render()
     setTimeout(connect, backoff)
     backoff = Math.min(backoff * 2, 10_000)
@@ -510,6 +539,10 @@ function onMessage(msg: any) {
   switch (msg.t) {
     case 'peer':
       if (msg.page && !st.page) send({ t: 'get-history' })
+      if (!msg.page) {
+        liveHistoryReceived = false
+        if (st.page) cancelLaunchStart()
+      }
       // A reload or crash mid-turn: no reply is coming.
       if (!msg.page && st.page && busy()) pageLost()
       st.page = !!msg.page
@@ -525,6 +558,7 @@ function onMessage(msg: any) {
       st.title = msg.title ?? ''
       st.chat = msg.chat ?? null
       st.cached = false
+      liveHistoryReceived = true
       if (st.phase === 'error') st.phase = 'idle'
       showLatestTurn()
       void saveCache()
@@ -539,6 +573,8 @@ function onMessage(msg: any) {
       break
     case 'status':
       if (msg.s === 'error') {
+        cancelLaunchStart()
+        recordingOrigin = null
         st.notice = ''
         st.phase = 'error'
         st.detail = errorText(String(msg.error ?? 'Unknown error'))
@@ -575,9 +611,12 @@ function onMessage(msg: any) {
       break
   }
   render()
+  maybeStartLaunchRecording()
 }
 
 function pageLost() {
+  cancelLaunchStart()
+  recordingOrigin = null
   if (talkTimer) clearInterval(talkTimer)
   talkTimer = null
   void bridge.audioControl(false)
@@ -587,6 +626,7 @@ function pageLost() {
 }
 
 function newChat() {
+  cancelLaunchStart()
   st.turns = []
   st.live = null
   st.top = 0
@@ -602,8 +642,11 @@ function newChat() {
 // --- talking ---------------------------------------------------------------
 let talkTimer: ReturnType<typeof setInterval> | null = null
 
-async function startTalk() {
+async function startTalk(origin: 'launch' | 'hold' = 'hold') {
+  cancelLaunchStart()
   if (st.ws !== 'open' || !st.page) return render()
+  if (closingHud || st.list || busy()) return
+  recordingOrigin = origin
   st.phase = 'starting'
   st.live = { user: '', reply: '', done: false }
   st.frames = 0
@@ -620,6 +663,7 @@ async function startTalk() {
   // The page may already have refused the turn (another chat, a reply still going).
   if (st.phase !== 'starting' && st.phase !== 'listening') return void bridge.audioControl(false)
   if (!ok) {
+    recordingOrigin = null
     st.phase = 'error'
     st.detail = 'Glasses microphone did not start.'
     st.live = null
@@ -630,15 +674,27 @@ async function startTalk() {
     if (st.phase !== 'listening' && st.phase !== 'starting') {
       if (talkTimer) clearInterval(talkTimer)
       talkTimer = null
-    } else if (performance.now() - st.talkStartedAt > MAX_TALK_MS) void stopTalk(true)
+    } else if (performance.now() - st.talkStartedAt > MAX_TALK_MS) {
+      // An unattended launch should not submit a minute of ambient audio.
+      // Held recordings keep their existing maximum-duration submission.
+      const sendIt = recordingOrigin === 'hold'
+      void stopTalk(sendIt)
+      if (!sendIt) flash('Recording timed out · Hold to talk', 4000)
+    }
     else render()
   }, 500)
 }
 
 async function stopTalk(sendIt: boolean) {
+  if (recordingOrigin === null) return
+  const live = st.live
+  recordingOrigin = null
   if (talkTimer) clearInterval(talkTimer)
   talkTimer = null
   await bridge.audioControl(false)
+  // A disconnect/error or a different turn may arrive while the bridge stops
+  // capture. Do not overwrite that state or submit the stale turn afterward.
+  if (st.live !== live || (st.phase !== 'starting' && st.phase !== 'listening')) return
   st.stoppedAt = performance.now()
   // A brush of the touchpad records next to nothing, and ChatGPT answers that
   // with an empty transcript: drop it instead.
@@ -675,6 +731,7 @@ function scroll(dir: 1 | -1) {
 // The private beta can use immediate exit. Do not send a new turn or cancel
 // an already submitted reply; the companion browser keeps running.
 async function closeHudImmediately() {
+  cancelLaunchStart()
   if (closingHud) return
   closingHud = true
   try {
@@ -708,21 +765,30 @@ bridge.onEvenHubEvent(event => {
   const talking = st.phase === 'listening' || st.phase === 'starting'
   switch (type) {
     case OsEventTypeList.DOUBLE_CLICK_EVENT:
+      if (launchPending) {
+        cancelLaunchStart()
+        return flash('Auto recording cancelled · Hold to talk')
+      }
       return void (talking ? stopTalk(false) : openList(MENU))
     case OsEventTypeList.CLICK_EVENT:
-      // Only ends a talk whose release never arrived.
-      if (st.phase === 'listening') void stopTalk(true)
+      // Submit the launch recording, or a held turn whose release was lost.
+      if (talking) void stopTalk(true)
       return
     case OsEventTypeList.LONG_PRESS_EVENT:
+      // A custom launch shortcut can deliver its press/release to the new
+      // plugin. Wait for the automatic path; do not relabel it as held.
+      if (launchPending) return
       if (st.phase === 'waiting' || st.phase === 'replying') flash('Wait for reply · Stuck? Menu > Refresh', 4000)
       else if (!talking) void startTalk()
       return
     case OsEventTypeList.LONG_PRESS_RELEASE_EVENT:
-      if (talking) void stopTalk(true)
+      if (talking && recordingOrigin === 'hold') void stopTalk(true)
       return
     case OsEventTypeList.SCROLL_BOTTOM_EVENT:
+      cancelLaunchStart()
       return scroll(1)
     case OsEventTypeList.SCROLL_TOP_EVENT:
+      cancelLaunchStart()
       return scroll(-1)
   }
 })
@@ -737,3 +803,4 @@ if (params.get('calib')) {
   connect()
   render()
 }
+

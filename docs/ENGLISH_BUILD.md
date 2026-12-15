@@ -2,7 +2,7 @@
 
 This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID and loopback protocol are unchanged.
 
-Versions: Even Hub plugin 0.5.4; Android companion 0.5.3 (versionCode 20).
+Versions: Even Hub plugin 0.5.5; Android companion 0.5.3 (versionCode 20).
 
 ## GitHub Actions
 
@@ -12,7 +12,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.4 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.5 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
 
 ## Local build
 
@@ -43,6 +43,17 @@ For the device check, close ChatGPT's sidebar inside the Android relay, open Cha
 
 Before building the APK, CI runs `android/tests/sidebar.test.cjs` against its host Chrome browser using Playwright. These are local DOM fixtures with stubbed microphone/reply hooks; they never access a ChatGPT account. Playwright is installed in the runner's temporary directory and is not an Android dependency. To run the same tests locally, make Playwright available to Node, set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` if using a system browser, and run `node --test android/tests/sidebar.test.cjs`.
 
+## Automatic first recording (plugin 0.5.5)
+
+Opening the plugin now starts one recording after the HUD is created, the Android page connects, and the current conversation has synchronized. Wait for the Listening indicator before speaking. The initial hint is `Tap: send · 2 taps: cancel`. A single tap finishes dictation and submits through the existing browser flow; a double tap cancels. After that first recording, use the existing hold-to-talk/release-to-submit controls for additional turns.
+
+An automatic recording ignores the press/release that can arrive from the custom plugin-launch shortcut. Cached conversation data cannot trigger it. Cancel, menu navigation, errors, or a lost connection consume the launch opportunity; reconnecting or refreshing history does not restart recording. Native contextual-menu foreground events do not trigger it either. Opening a new plugin instance enables a new first recording.
+
+The automatic recording cancels after 60 seconds if it has not been submitted. Normal held recordings retain their existing 60-second submission limit. Silence detection is not included. To browse history instead of dictating, double-tap to cancel, then double-tap again for the menu.
+
+This update requires only the 0.5.5 EHPK; keep Android companion 0.5.3. Tests execute the plugin with a fake Even bridge and WebSocket to verify readiness, one-time launch behavior, gestures, and reconnection. Validate launch from the customized hold shortcut, tap submission, double-tap cancellation, and reopening after Exit on actual G2 hardware.
+
 ## Validation
 
 Check the HUD menu, gestures, history, errors, Android status, notification, and screen-off operation on your own device. Native build success is not a hardware or security certification. The upstream relay's local unauthenticated broker and browser automation risks remain unchanged.
+
