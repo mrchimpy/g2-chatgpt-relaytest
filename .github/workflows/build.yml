@@ -28,9 +28,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Install Android SDK
+      - name: Set up Android command-line tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - name: Install Android SDK platform 37.2
         run: |
-          sdkmanager --list
+          sdkmanager --version
           sdkmanager 'platforms;android-37.2'
       - name: Configure optional persistent signing key
         env:
