@@ -2,7 +2,7 @@
 
 This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID and loopback protocol are unchanged.
 
-Versions: Even Hub plugin 0.5.9; Android companion 0.5.3 (versionCode 20).
+Versions: Even Hub plugin 0.5.10; Android companion 0.5.3 (versionCode 20).
 
 ## GitHub Actions
 
@@ -12,7 +12,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.9 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.10 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
 
 ## Local build
 
@@ -80,6 +80,12 @@ This is a tuning change to the existing energy detector, not voice classificatio
 Restore the v0.5.7 adaptive reset threshold (greater of -48 dBFS and noise floor plus 8 dB) while retaining the v0.5.8 requirement for 200 ms of consecutive qualifying windows. Initial speech detection stays at the greater of -44 dBFS and noise floor plus 12 dB. This isolates reset-threshold sensitivity after device testing showed the v0.5.8 threshold could show a countdown during speech.
 
 The six-second silence window, countdown presentation, audio forwarding, brief-noise handling, and manual controls are unchanged. Synthetic PCM tests cover softer sustained speech, brief softer sounds, the unchanged initial gate, and below-threshold background audio. Install the 0.5.9 EHPK with Android companion 0.5.3. Validate conversational speech and breathing on G2 hardware before further tuning.
+
+## Intermediate resume threshold (plugin 0.5.10)
+
+Raise only the minimum resumed-speech threshold from -48 to -46 dBFS after device testing showed walking noise could interrupt automatic submission. The effective reset threshold is now the greater of -46 dBFS and the adaptive noise floor plus 8 dB. Initial speech detection, 200 ms consecutive activity requirement, six-second quiet duration, HUD presentation, audio forwarding and manual gestures remain unchanged. Regression tests verify sustained activity between the old and new thresholds no longer resets the countdown, while activity above the new threshold still resets after 200 ms.
+
+Install the 0.5.10 EHPK with the unchanged Android 0.5.3 companion. Real-world walking and conversational speech still require validation; the energy detector cannot reliably distinguish speech from mechanical noise.
 
 ## Validation
 

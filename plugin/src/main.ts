@@ -694,7 +694,7 @@ const PCM_GAP_MS = 500
 const SPEECH_ARM_MS = 200
 const SPEECH_RESUME_MS = 200
 const MIN_SPEECH_DBFS = -44
-const MIN_RESUME_DBFS = -48
+const MIN_RESUME_DBFS = -46
 
 class LaunchSilenceDetector {
   private noiseDb = -58
@@ -758,9 +758,9 @@ class LaunchSilenceDetector {
       const db = 10 * Math.log10(variance)
       this.resetWindow()
 
-      // Keep the original speech-onset threshold. Restore the more
-      // sensitive v0.5.7 threshold for resumed speech, but retain the
-      // 200 ms consecutive-window requirement introduced in v0.5.8.
+      // Keep the original speech-onset threshold. Tune the resume floor
+      // to -46 dBFS, between the previous -44 and -48 dBFS settings.
+      // Retain the adaptive +8 dB margin and 200 ms confirmation.
       const speechDb = Math.max(MIN_SPEECH_DBFS, this.noiseDb + 12)
       const resumeDb = Math.max(MIN_RESUME_DBFS, this.noiseDb + 8)
       const backgroundDb = resumeDb
