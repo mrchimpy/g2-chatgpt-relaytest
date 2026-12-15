@@ -75,7 +75,7 @@ internal object MicPolicy {
         return Pairing(sink, source)
     }
 
-    // Pass startupMs only on the isolated meter before its first verification.
+    // Pass startupMs only before the recorder's first verification.
     // A present configuration with no device is a mismatch, never a reason to wait.
     fun assess(
         pair: Pairing, output: Port?, routed: List<Port>, activeMics: List<Mic>,

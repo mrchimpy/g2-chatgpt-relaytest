@@ -42,7 +42,10 @@ prefs:
  * a GeckoView to it while visible.
  */
 object Relay {
-    data class Status(val glasses: Boolean = false, val page: Boolean = false, val phase: String = "-")
+    data class Status(
+        val glasses: Boolean = false, val page: Boolean = false, val phase: String = "-",
+        val bluetooth: String = "off", val recordingBt: Boolean = false,
+    )
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var app: Context
@@ -183,8 +186,8 @@ object Relay {
             return GeckoResult.fromValue(if (allow) ContentPermission.VALUE_ALLOW else ContentPermission.VALUE_DENY)
         }
 
-        // The page only ever gets the synthetic mic from the extension; the
-        // phone's real microphone stays off.
+        // Both sources use the extension's synthetic mic. A browser page
+        // cannot request direct access to a physical input.
         override fun onMediaPermissionRequest(
             session: GeckoSession,
             uri: String,

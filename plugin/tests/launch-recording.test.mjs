@@ -25,7 +25,7 @@ const GESTURE = {
 const HISTORY = { t: 'history', why: 'asked', chat: 'live-chat', title: 'Live chat', turns: [] }
 const FRESH_HISTORY = { t: 'history', why: 'new-chat', chat: null, title: 'ChatGPT', turns: [] }
 
-async function fixture(t, { cache = null, startupResult = 0, microphoneResult = true } = {}) {
+async function fixture(t, { cache = null, startupResult = 0, microphoneResult = true, storage = new Map() } = {}) {
   let now = 1000
   let nextTimer = 1
   let eventHandler
@@ -95,8 +95,11 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
       eventHandler = callback
       return () => { eventHandler = null }
     },
-    async getLocalStorage() { return cache === null ? null : JSON.stringify(cache) },
-    async setLocalStorage() { return true },
+    async getLocalStorage(key) {
+      if (key === 'chatrelay.history') return cache === null ? null : JSON.stringify(cache)
+      return storage.get(key) ?? null
+    },
+    async setLocalStorage(key, value) { storage.set(key, value); return true },
     async audioControl(enabled, source) {
       events.push(enabled ? 'microphone-on' : 'microphone-off')
       microphones.push({ enabled, source })
@@ -163,6 +166,7 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
   const context = createContext({
     sdk,
     crypto: globalThis.crypto,
+    TextEncoder,
     URL,
     location: { href: 'http://plugin.test/' },
     performance: { now: () => now },
@@ -967,3 +971,120 @@ for (const event of ['blocked', 'lost', 'ended', 'disconnect', 'cancel', 'timeou
     assert.equal(f.sockets.length, 1)
   })
 }
+
+async function authenticated(t, storage = new Map()) {
+  const f = await fixture(t, { storage })
+  await f.open()
+  const nonce = '2'.repeat(48)
+  assert.equal(new URL(f.sockets[0].url).searchParams.get('bt'), '1')
+  await f.receive({ t: 'bt-challenge', launch: launch(f), nonce })
+  for (let i = 0; !f.sent('bt-proof').length && i < 150; i++) await new Promise(resolve => setTimeout(resolve, 5))
+  const proof = f.sent('bt-proof')[0]
+  assert.deepEqual(Object.keys(proof).sort(), ['key', 'proof', 't'])
+  const pub = await crypto.subtle.importKey('spki', Buffer.from(proof.key, 'hex'),
+    { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])
+  assert.equal(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub, Buffer.from(proof.proof, 'hex'),
+    new TextEncoder().encode('g2-bt-v1|' + launch(f) + '|' + nonce)), true)
+  await f.receive({ t: 'bt-input', launch: launch(f) })
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.receive(FRESH_HISTORY)
+  assert.deepEqual(f.sent('bt-start'), [{ t: 'bt-start', turn: 1, chat: null }])
+  assert.equal(f.sent('start').length, 0)
+  return f
+}
+
+async function packet(f, db = -30, turn = 1, windows = 5) {
+  await f.advance(windows * 20)
+  await f.receive({ t: 'bt-audio', turn, levels: Array(windows).fill(db) })
+}
+
+test('live BT signs each launch with a persistent key and waits for both page and headset', async t => {
+  const storage = new Map()
+  const f = await authenticated(t, storage)
+  const second = await authenticated(t, storage)
+  assert.equal(f.sent('bt-proof')[0].key, second.sent('bt-proof')[0].key)
+  assert.notEqual(f.sent('bt-proof')[0].proof, second.sent('bt-proof')[0].proof)
+  await packet(f)
+  await f.advance(160)
+  assert.match(f.display.get('status'), /Preparing/)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.advance(160)
+  assert.match(f.display.get('status'), /Recording over BT/)
+  await f.audio()
+  assert.equal(f.frames.length, 0)
+  await f.advance(1000)
+  await f.gesture(GESTURE.tap)
+  assert.deepEqual(f.sent('bt-stop'), [{ t: 'bt-stop', turn: 1 }])
+  assert.equal(f.sent('stop').length, 0)
+  assert.deepEqual(f.microphones, [])
+  await f.receive({ t: 'transcript', text: 'test question' })
+  await f.receive({ t: 'reply', done: true, text: 'test answer', chat: 'bt-chat' })
+  await f.advance(160)
+  assert.match(f.display.get('body'), /test answer/)
+  await f.gesture(GESTURE.hold)
+  assert.deepEqual(f.sent('bt-start')[1], { t: 'bt-start', turn: 2, chat: 'bt-chat' })
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.receive({ t: 'bt-abort', turn: 1 })
+  await packet(f, -30, 2)
+  await f.advance(950)
+  await f.gesture(GESTURE.release)
+  assert.deepEqual(f.sent('bt-stop')[1], { t: 'bt-stop', turn: 2 })
+  assert.deepEqual(f.microphones, [])
+})
+
+test('live BT quiet countdown resets on speech and ends in exactly one submit', async t => {
+  const f = await authenticated(t)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.advance(160)
+  assert.match(f.display.get('status'), /Preparing/)
+  for (let i = 0; i < 3; i++) await packet(f)
+  for (let i = 0; i < 45; i++) await packet(f, -80)
+  assert.match(f.display.get('status'), /Auto-send/)
+  for (let i = 0; i < 4; i++) await packet(f)
+  for (let i = 0; i < 59; i++) await packet(f, -80)
+  assert.equal(f.sent('bt-stop').length, 0)
+  await packet(f, -80)
+  await f.advance(4000)
+  assert.equal(f.sent('bt-stop').length, 1)
+  assert.equal(f.sent('bt-alive').length > 0, true)
+  assert.deepEqual(f.microphones, [])
+})
+
+for (const reason of ['double tap', 'early tap', 'lost during countdown', 'disconnected', 'error', 'no frames', 'silent timeout']) {
+  test('live BT never submits on ' + reason, async t => {
+    const f = await authenticated(t)
+    await f.receive({ t: 'status', s: 'listening' })
+    if (reason !== 'no frames' && reason !== 'early tap') {
+      for (let i = 0; i < 4; i++) await packet(f, reason === 'silent timeout' ? -80 : -30)
+      for (let i = 0; i < 40; i++) await packet(f, -80)
+    }
+    if (reason === 'double tap') await f.gesture(GESTURE.double)
+    if (reason === 'early tap') await f.gesture(GESTURE.tap)
+    if (reason === 'lost during countdown') {
+      assert.match(f.display.get('status'), /Auto-send/)
+      await f.receive({ t: 'bt-abort', turn: 1 })
+      assert.match(f.display.get('hint'), /BT mic lost/)
+    }
+    if (reason === 'disconnected') await f.disconnect()
+    if (reason === 'error') await f.receive({ t: 'status', s: 'error', error: 'dictation button not found' })
+    await f.advance(66_000)
+    if (['early tap', 'double tap', 'no frames', 'silent timeout'].includes(reason)) {
+      assert.deepEqual(f.sent('bt-cancel'), [{ t: 'bt-cancel', turn: 1 }])
+    }
+    assert.equal(f.sent('bt-stop').length + f.sent('stop').length, 0)
+    assert.deepEqual(f.microphones, [])
+  })
+}
+
+test('late BT messages cannot change an established G2 turn', async t => {
+  const f = await fixture(t)
+  await f.ready({ history: FRESH_HISTORY })
+  await f.receive({ t: 'bt-challenge', launch: launch(f), nonce: '5'.repeat(48) })
+  await f.receive({ t: 'bt-input', launch: launch(f) })
+  await f.receive({ t: 'bt-abort', turn: 0 })
+  await f.audio()
+  assert.equal(f.frames.length, 1)
+  assert.equal(f.sent('bt-proof').length, 0)
+  await f.advance(160)
+  assert.match(f.display.get('status'), /Recording over G2/)
+})

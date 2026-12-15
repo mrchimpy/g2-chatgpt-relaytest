@@ -3,6 +3,8 @@ package com.g2codeterminal.relay
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import java.lang.ref.WeakReference
@@ -32,9 +34,10 @@ import org.json.JSONObject
  * Glasses messages go to the page and page messages to the glasses (and ctl);
  * the broker adds {"t": "peer"} notices when a side connects or leaves.
  */
-class Broker(
+class Broker internal constructor(
     port: Int,
     private val audio: AudioManager,
+    private val access: BtAccess? = null,
     private val checkOnlyStatus: ((ready: Boolean, headset: Boolean?) -> Unit)? = null,
 ) : WebSocketServer(InetSocketAddress(LOOPBACK, port)) {
     private val roles = ConcurrentHashMap<WebSocket, String>()
@@ -42,6 +45,27 @@ class Broker(
     // receive history, cause peer events or inject audio into any turn.
     private val checks = ConcurrentHashMap<WebSocket, WeakReference<PhoneCheck>>()
     private val other = mapOf("glasses" to "page", "page" to "glasses", "ctl" to "page")
+    private val live = if (Build.VERSION.SDK_INT >= 31 && access != null && checkOnlyStatus == null)
+        BluetoothChat(audio, access) else null
+    private data class Pending(val launch: String, val headset: Headset?, val nonce: String)
+    private val pending = ConcurrentHashMap<WebSocket, Pending>()
+
+    fun disableBluetooth() {
+        live?.disable()
+    }
+
+    // Keep pending clients outside the chat until the input is fixed. The
+    // bt-input notice must precede any peer/history that can start dictation.
+    @Synchronized private fun finishProof(conn: WebSocket, request: Pending, response: JSONObject?) {
+        if (!pending.remove(conn, request) || !conn.isOpen) return
+        val authorized = response != null && response.optString("t") == "bt-proof" &&
+            access?.authorize(request.launch, request.nonce, response.optString("key"), response.optString("proof")) == true
+        val useBt = authorized && request.headset != null
+        if (useBt) live?.select(conn, requireNotNull(request.headset), request.launch)
+        Log.i(MIC_TAG, "plugin paired=$authorized chat=${if (useBt) "BT" else "G2"}")
+        roles[conn] = "glasses"
+        peers()
+    }
 
     // Audio of the current turn, from glasses "start" to "stop".
     private var turnStart = 0L
@@ -88,10 +112,18 @@ class Broker(
                     return
                 }
                 MicSessions.Mode.CHAT -> {
-                    // Discovery only. This build keeps real ChatGPT turns on G2.
                     val start = SystemClock.elapsedRealtime()
                     val candidate = runCatching { Headset.discover(audio) }.getOrNull()
                     checkOnlyStatus?.invoke(true, candidate != null)
+                    if (local && launch != null && uri.getQueryParameter("bt") == "1" && live != null &&
+                        access?.enabled == true && (candidate != null || access.pairing)) {
+                        val request = Pending(launch, candidate, BtProof.challenge())
+                        pending[conn] = request
+                        conn.send(JSONObject().put("t", "bt-challenge").put("launch", launch)
+                            .put("nonce", request.nonce).toString())
+                        Handler(Looper.getMainLooper()).postDelayed({ finishProof(conn, request, null) }, 5000)
+                        return
+                    }
                     val chat = if (checkOnlyStatus == null) "G2" else "off"
                     Log.i(MIC_TAG, "launch eligibleBT=${candidate != null} chat=$chat discoveryMs=${SystemClock.elapsedRealtime() - start}")
                 }
@@ -124,6 +156,8 @@ class Broker(
     }
 
     override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
+        pending.remove(conn)
+        live?.disconnected(conn)
         checks.remove(conn)?.get()?.cancel()
         val role = roles.remove(conn) ?: return
         Log.i(TAG, "$role disconnected ($code $reason)")
@@ -132,7 +166,7 @@ class Broker(
     }
 
     override fun onMessage(conn: WebSocket, message: ByteBuffer) {
-        if (roles[conn] != "glasses") return
+        if (roles[conn] != "glasses" || live?.blocksOtherInput(conn) == true) return
         val pcm = ByteArray(message.remaining()).also { message.get(it) }
         synchronized(this) {
             if (turnStart != 0L) {
@@ -144,6 +178,11 @@ class Broker(
     }
 
     override fun onMessage(conn: WebSocket, message: String) {
+        pending[conn]?.let {
+            val proof = if (message.length <= 1024) runCatching { JSONObject(message) }.getOrNull() else null
+            finishProof(conn, it, proof)
+            return
+        }
         checks[conn]?.let {
             if (message.length <= 64 && runCatching { JSONObject(message).optString("t") }.getOrNull() == "bt-end") {
                 it.get()?.cancel()
@@ -158,6 +197,16 @@ class Broker(
             return
         }
         val t = obj.optString("t")
+        if (t.startsWith("bt-")) {
+            if (role == "glasses" && t != "bt-proof") {
+                val page = roles.entries.singleOrNull { it.value == "page" && it.key.isOpen }?.key
+                live?.command(conn, obj, page)
+            }
+            return
+        }
+        if (role != "page" && live?.blocksOtherInput(conn) == true && t in listOf("start", "stop", "cancel")) return
+        if (role != "page" && live?.recording() == true && t !in listOf("ping", "metric", "get-history")) return
+        if (role == "page" && t == "status") live?.pageStatus(conn, obj.optString("s"))
         if (t == "ping") {
             conn.send(JSONObject().put("t", "pong").put("ts", obj.opt("ts")).toString())
             return

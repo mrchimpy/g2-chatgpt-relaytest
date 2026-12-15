@@ -304,3 +304,63 @@ test('dictation beginning during a control wait cancels pending history work', a
   assert.equal(state.micCloses, 0)
   assert.equal(await page.evaluate(() => window.messages.some(m => m.s === 'error')), false)
 })
+
+// Exercise the real extension scripts on a local secure-origin fixture. Web
+// Audio is real, while transcription, the DOM and replies are simulated.
+for (const end of ['stop', 'cancel']) {
+  test('live headset PCM through the synthetic microphone and ' + end, async t => {
+    const page = await browser.newPage()
+    t.after(() => page.close())
+    await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body:
+      '<!doctype html><title>ChatGPT</title><button id="arm">Arm</button>' +
+      '<textarea id="prompt-textarea"></textarea><button id="mic" aria-label="Dictate">Dictate</button>' +
+      '<button id="cancel" aria-label="Cancel dictation" hidden>Cancel</button>' +
+      '<button id="done" aria-label="Stop dictation" hidden>Done</button>' +
+      '<button id="send" aria-label="Send prompt" hidden>Send</button>' }))
+    await page.goto('https://relay.test/')
+    await page.addScriptTag({ path: path.join(__dirname, '../app/src/main/assets/relay/synth-mic.js') })
+    await page.evaluate(() => {
+      window.eventsLog = []
+      window.actions = []
+      window.__replyWatch = { SEL: { stop: '[data-stop]' }, hooks: {}, turns: [], arm() {} }
+      const el = id => document.getElementById(id)
+      window.request = t => window.postMessage('g2>page:' + JSON.stringify({ t }), '*')
+      window.addEventListener('message', ev => {
+        if (typeof ev.data === 'string' && ev.data.startsWith('g2>bridge:')) eventsLog.push(JSON.parse(ev.data.slice(10)))
+      })
+      el('mic').onclick = async () => {
+        window.stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+        actions.push('dictate')
+        el('cancel').hidden = el('done').hidden = false
+      }
+      el('cancel').onclick = () => { actions.push('cancel'); stream.getTracks()[0].stop() }
+      el('done').onclick = () => {
+        actions.push('transcribe')
+        stream.getTracks()[0].stop()
+        el('prompt-textarea').value = 'Local transcript'
+        el('send').hidden = false
+        window.__synthMic.state.onTranscribe(200, 10)
+      }
+      el('send').onclick = () => {
+        actions.push('send')
+        setTimeout(() => window.__replyWatch.hooks.onDone({ n: 1, text: 'Local reply' }, 'fixture'), 20)
+      }
+    })
+    await page.addScriptTag({ content: source })
+    await page.click('#arm')
+    await page.evaluate(() => request('start'))
+    await page.waitForFunction(() => eventsLog.some(m => m.s === 'listening'), null, { timeout: 5000 })
+    await page.evaluate(() => {
+      const samples = Int16Array.from({ length: 640 }, (_, i) => Math.round(15000 * Math.sin(i * 440 * Math.PI / 8000)))
+      for (let i = 0; i < 8; i++) window.postMessage({ g2pcm: samples.buffer }, '*')
+    })
+    await page.waitForFunction(() => window.__synthMic.state.live.samples === 5120, null, { timeout: 2000 })
+    await page.evaluate(end => request(end), end)
+    await page.waitForFunction(() => !window.__synthMic.live.active && window.__relay.phase === 'idle', null, { timeout: 5000 })
+    if (end === 'stop') await page.waitForFunction(() => eventsLog.some(m => m.t === 'reply' && m.done), null, { timeout: 2000 })
+    const result = await page.evaluate(() => ({ actions, eventsLog }))
+    assert.deepEqual(result.actions, end === 'stop' ? ['dictate', 'transcribe', 'send'] : ['dictate', 'cancel'])
+    assert.deepEqual(result.eventsLog.filter(m => ['transcript', 'reply'].includes(m.t)).map(m => m.text),
+      end === 'stop' ? ['Local transcript', 'Local reply'] : [])
+  })
+}

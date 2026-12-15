@@ -14,8 +14,8 @@ android {
         manifestPlaceholders["relayLabel"] = "G2 Relay"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.6.0"
+        versionCode = 23
+        versionName = "0.6.1"
         // The test phone (Galaxy Z Fold5) is arm64; GeckoView ships every ABI.
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -25,8 +25,12 @@ android {
         create("btCheck") {
             initWith(getByName("debug"))
             applicationIdSuffix = ".btcheck"
-            versionNameSuffix = ".1"
             manifestPlaceholders["relayLabel"] = "G2 Relay BT Test"
+        }
+        create("btLive") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".btlive"
+            manifestPlaceholders["relayLabel"] = "G2 Relay Live"
         }
     }
 
@@ -38,7 +42,10 @@ android {
 
 androidComponents {
     onVariants(selector().withBuildType("btCheck")) { variant ->
-        variant.outputs.forEach { it.versionCode.set(22) }
+        variant.outputs.forEach {
+            it.versionCode.set(22)
+            it.versionName.set("0.6.0.1")
+        }
     }
 }
 

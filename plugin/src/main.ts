@@ -143,7 +143,7 @@ let launchNewChatTimer: ReturnType<typeof setTimeout> | null = null
 let recordingOrigin: 'launch' | 'hold' | null = null
 let launchSilence: LaunchSilenceDetector | null = null
 let pendingStopIntent: { sendIt: boolean } | null = null
-let glassesMicReady = false
+let inputReady = false
 
 function clearLaunchNewChatWait() {
   launchAwaitingNewChat = false
@@ -310,11 +310,11 @@ function statusLine(lines: number): string {
     case 'starting':
       return '◎ Preparing dictation…'
     case 'listening': {
-      if (!glassesMicReady) return '◎ Preparing dictation…'
+      if (!inputReady) return '◎ Preparing dictation…'
       const remaining = launchSilence?.remainingMs(now)
       if (remaining != null) return `● Auto-send in ${Math.max(1, Math.ceil(remaining / 1000))}s`
       if (launchSilence?.audioInterrupted(now)) return '○ Audio interrupted · Tap to send'
-      return recordingLine('G2', st.talkStartedAt)
+      return recordingLine(useBt ? 'BT' : 'G2', st.talkStartedAt)
     }
     case 'waiting':
       return `… ${st.detail || 'Processing'} ${secs(now - st.stoppedAt)}s`
@@ -541,6 +541,66 @@ let btStartedAt = 0
 let btTimer: ReturnType<typeof setInterval> | null = null
 let btDeadline: ReturnType<typeof setTimeout> | null = null
 let chatSocket = false
+let useBt = false
+let btTurn = 0
+const IDENTITY_KEY = 'chatrelay.bt-key-v1'
+
+// Only the local companion can ask for this proof, once before the first peer.
+// A private key stays in the plugin's storage, outside the connection URL.
+const hex = (bytes: ArrayBuffer) => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('')
+async function provePlugin(socket: WebSocket, nonce: string) {
+  if (!/^[a-f0-9]{48}$/.test(nonce) || !BROKER.startsWith('ws://127.0.0.1:8777/')) return
+  let response: Record<string, unknown> = { t: 'bt-proof' }
+  try {
+    const ec = { name: 'ECDSA', namedCurve: 'P-256' }
+    const raw = await bridge.getLocalStorage(IDENTITY_KEY)
+    let privateKey: CryptoKey
+    let key: string
+    if (raw) {
+      const data = JSON.parse(raw)
+      privateKey = await crypto.subtle.importKey('jwk', data.privateKey, ec, false, ['sign'])
+      key = data.key
+    } else {
+      const pair = await crypto.subtle.generateKey(ec, true, ['sign', 'verify'])
+      privateKey = pair.privateKey
+      key = hex(await crypto.subtle.exportKey('spki', pair.publicKey))
+      const data = JSON.stringify({ key, privateKey: await crypto.subtle.exportKey('jwk', privateKey) })
+      const saved = await bridge.setLocalStorage(IDENTITY_KEY, data)
+      if (!saved && await bridge.getLocalStorage(IDENTITY_KEY) !== data) throw new Error('storage unavailable')
+    }
+    const bytes = new TextEncoder().encode(`g2-bt-v1|${launchId}|${nonce}`)
+    const proof = hex(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, bytes))
+    response = { t: 'bt-proof', key, proof }
+  } catch {
+    // Unavailable crypto or storage keeps this launch on the normal G2 path.
+  }
+  if (socket === ws && !closingHud && !chatSocket && !btTest) send(response)
+}
+
+function liveAudio(msg: any) {
+  if (!useBt || msg.turn !== btTurn || !st.live) return
+  if (msg.t === 'bt-abort') {
+    if (st.phase !== 'waiting' && recordingOrigin === null) return
+    if (talkTimer) clearInterval(talkTimer)
+    talkTimer = null
+    pendingStopIntent = null
+    recordingOrigin = null
+    launchSilence = null
+    st.live = null
+    st.phase = 'idle'
+    return flash('BT mic lost · Cancelled', 5000)
+  }
+  if (!recordingOrigin || !Array.isArray(msg.levels)) return
+  const now = performance.now()
+  if (!inputReady) {
+    inputReady = true
+    st.talkStartedAt = now
+    render()
+  }
+  st.frames++
+  if (st.phase === 'listening' && recordingOrigin === 'launch' && now - st.talkStartedAt < MAX_TALK_MS &&
+      msg.levels.length && launchSilence?.pushLevels(msg.levels, now)) void stopTalk(true)
+}
 
 function finishBtTest(result: 'lost' | 'blocked' | 'ended', notify = false) {
   if (btTest !== 'active' && btTest !== 'pending') return
@@ -576,7 +636,8 @@ function testUpdate(event: string) {
 
 function connect() {
   liveHistoryReceived = false
-  const socket = new WebSocket(`${BROKER}&launch=${launchId}&resume=${hasConnected ? 1 : 0}`)
+  const socket = new WebSocket(`${BROKER}&bt=1&launch=${launchId}&resume=${hasConnected ? 1 : 0}`)
+  let challenged = false
   ws = socket
   socket.binaryType = 'arraybuffer'
   socket.onopen = () => {
@@ -610,6 +671,18 @@ function connect() {
       return
     }
     if (btTest) return
+    if (msg.t === 'bt-challenge') {
+      if (!chatSocket && !challenged && msg.launch === launchId) {
+        challenged = true
+        void provePlugin(socket, msg.nonce)
+      }
+      return
+    }
+    if (msg.t === 'bt-input') {
+      if (challenged && !chatSocket && msg.launch === launchId) useBt = true
+      return
+    }
+    if (msg.t === 'bt-audio' || msg.t === 'bt-abort') return liveAudio(msg)
     chatSocket = true
     onMessage(msg)
   }
@@ -692,7 +765,7 @@ function onMessage(msg: any) {
         st.detail = errorText(String(msg.error ?? 'Unknown error'))
         if (talkTimer) clearInterval(talkTimer)
         talkTimer = null
-        void bridge.audioControl(false)
+        if (!useBt) void bridge.audioControl(false)
         showLatestTurn()
       } else if (msg.s === 'listening' && st.phase === 'starting') {
         st.phase = 'listening'
@@ -733,7 +806,7 @@ function pageLost() {
   pendingStopIntent = null
   if (talkTimer) clearInterval(talkTimer)
   talkTimer = null
-  void bridge.audioControl(false)
+  if (!useBt) void bridge.audioControl(false)
   st.live = null
   st.phase = 'error'
   st.detail = 'ChatGPT page disconnected. Message or reply may not have been delivered.'
@@ -766,8 +839,19 @@ const SPEECH_ARM_MS = 200
 const SPEECH_RESUME_MS = 200
 const MIN_SPEECH_DBFS = -44
 const MIN_RESUME_DBFS = -46
+// Start with the proven G2 settings. Earbud gain can be tuned independently.
+const BT_SPEECH_DBFS = -44
+const BT_RESUME_DBFS = -46
 
 class LaunchSilenceDetector {
+  private readonly speechFloor: number
+  private readonly resumeFloor: number
+
+  constructor(bluetooth = false) {
+    this.speechFloor = bluetooth ? BT_SPEECH_DBFS : MIN_SPEECH_DBFS
+    this.resumeFloor = bluetooth ? BT_RESUME_DBFS : MIN_RESUME_DBFS
+  }
+
   private noiseDb = -58
   private evidenceMs = 0
   private resumeEvidenceMs = 0
@@ -829,43 +913,59 @@ class LaunchSilenceDetector {
       const db = 10 * Math.log10(variance)
       this.resetWindow()
 
-      // Keep the original speech-onset threshold. Tune the resume floor
-      // to -46 dBFS, between the previous -44 and -48 dBFS settings.
-      // Retain the adaptive +8 dB margin and 200 ms confirmation.
-      const speechDb = Math.max(MIN_SPEECH_DBFS, this.noiseDb + 12)
-      const resumeDb = Math.max(MIN_RESUME_DBFS, this.noiseDb + 8)
-      const backgroundDb = resumeDb
-      if (db < backgroundDb || (!this.armed && db < speechDb)) {
-        const target = Math.max(-80, Math.min(-35, db))
-        this.noiseDb += (target - this.noiseDb) * (target < this.noiseDb ? 0.05 : 0.015)
-      }
-
-      if (!this.armed) {
-        if (db >= speechDb) this.evidenceMs += PCM_WINDOW_MS
-        else this.evidenceMs = Math.max(0, this.evidenceMs - PCM_WINDOW_MS)
-        if (this.evidenceMs >= SPEECH_ARM_MS) this.armed = true
-        this.resetQuiet()
-        continue
-      }
-
-      if (db >= resumeDb) {
-        // A breath, click or other brief loud event pauses the countdown,
-        // but only 200 ms of consecutive qualifying windows resets it.
-        // Do not submit while a possible speech onset is being evaluated.
-        this.resumeEvidenceMs = Math.min(SPEECH_RESUME_MS, this.resumeEvidenceMs + PCM_WINDOW_MS)
-        if (this.resumeEvidenceMs >= SPEECH_RESUME_MS) this.resetQuiet()
-        continue
-      }
-
-      // Brief activity did not qualify as resumed speech. Preserve the
-      // accumulated quiet time, excluding the louder candidate windows.
-      this.resumeEvidenceMs = 0
-      // Timestamp each window within a batched event, not just the event
-      // itself. Partial windows are carried into the next valid packet.
-      const endAt = now - (count - i - 1) / PCM_SAMPLES_PER_MS
-      if (this.quietSince === null) this.quietSince = endAt - PCM_WINDOW_MS
-      this.quietMs += PCM_WINDOW_MS
+      this.observe(db, now - (count - i - 1) / PCM_SAMPLES_PER_MS)
     }
+    return this.shouldSend(now)
+  }
+
+  // Bluetooth PCM stays in the companion. Each number represents exactly
+  // one complete 320-sample window, even when Android reads a partial frame.
+  pushLevels(levels: number[], now: number): boolean {
+    if (!levels.length || levels.length > PCM_GAP_MS / PCM_WINDOW_MS ||
+        levels.some(db => !Number.isFinite(db) || db < -120.01 || db > 0.01)) {
+      this.interrupt()
+      return false
+    }
+    if (this.audioInterrupted(now)) this.interrupt()
+    this.lastAudioAt = now
+    levels.forEach((db, i) => this.observe(db, now - (levels.length - i - 1) * PCM_WINDOW_MS))
+    return this.shouldSend(now)
+  }
+
+  private observe(db: number, endAt: number) {
+    const speechDb = Math.max(this.speechFloor, this.noiseDb + 12)
+    const resumeDb = Math.max(this.resumeFloor, this.noiseDb + 8)
+    const backgroundDb = resumeDb
+    if (db < backgroundDb || (!this.armed && db < speechDb)) {
+      const target = Math.max(-80, Math.min(-35, db))
+      this.noiseDb += (target - this.noiseDb) * (target < this.noiseDb ? 0.05 : 0.015)
+    }
+
+    if (!this.armed) {
+      if (db >= speechDb) this.evidenceMs += PCM_WINDOW_MS
+      else this.evidenceMs = Math.max(0, this.evidenceMs - PCM_WINDOW_MS)
+      if (this.evidenceMs >= SPEECH_ARM_MS) this.armed = true
+      this.resetQuiet()
+      return
+    }
+
+    if (db >= resumeDb) {
+      // A breath, click or other brief loud event pauses the countdown,
+      // but only 200 ms of consecutive qualifying windows resets it.
+      // Do not submit while a possible speech onset is being evaluated.
+      this.resumeEvidenceMs = Math.min(SPEECH_RESUME_MS, this.resumeEvidenceMs + PCM_WINDOW_MS)
+      if (this.resumeEvidenceMs >= SPEECH_RESUME_MS) this.resetQuiet()
+      return
+    }
+
+    // Brief activity did not qualify as resumed speech. Preserve the
+    // accumulated quiet time, excluding the louder candidate windows.
+    this.resumeEvidenceMs = 0
+    if (this.quietSince === null) this.quietSince = endAt - PCM_WINDOW_MS
+    this.quietMs += PCM_WINDOW_MS
+  }
+
+  private shouldSend(now: number): boolean {
     // Evaluate only after the entire packet. A candidate onset at the
     // deadline must either resolve as brief noise or reset the countdown.
     return this.resumeEvidenceMs === 0 && this.remainingMs(now) === 0
@@ -881,8 +981,8 @@ async function startTalk(origin: 'launch' | 'hold' = 'hold') {
   if (st.ws !== 'open' || !st.page) return render()
   if (closingHud || st.list || busy()) return
   recordingOrigin = origin
-  glassesMicReady = false
-  launchSilence = origin === 'launch' ? new LaunchSilenceDetector() : null
+  inputReady = false
+  launchSilence = origin === 'launch' ? new LaunchSilenceDetector(useBt) : null
   st.phase = 'starting'
   st.live = { user: '', reply: '', done: false }
   st.frames = 0
@@ -892,9 +992,30 @@ async function startTalk(origin: 'launch' | 'hold' = 'hold') {
   st.talkStartedAt = performance.now()
   showLatestTurn()
   render()
-  send(st.chat === undefined ? { t: 'start' } : { t: 'start', chat: st.chat })
+  const start = useBt ? { t: 'bt-start', turn: ++btTurn } : { t: 'start' }
+  send(st.chat === undefined ? start : { ...start, chat: st.chat })
   // Never leave a second timer running (a leaked one kept sending "stop" every 500 ms).
   if (talkTimer) clearInterval(talkTimer)
+  if (useBt) {
+    // No SDK microphone request at any point on the Bluetooth path.
+    talkTimer = setInterval(() => {
+      if (!recordingOrigin) return
+      const elapsed = performance.now() - st.talkStartedAt
+      if ((!inputReady || st.phase === 'starting') && elapsed >= 15_000) {
+        void stopTalk(false)
+        return flash('BT mic unavailable · Cancelled', 4000)
+      }
+      if (elapsed >= MAX_TALK_MS) {
+        const submit = recordingOrigin === 'hold'
+        void stopTalk(submit)
+        if (!submit) flash('Recording timed out · Hold to talk', 4000)
+        return
+      }
+      send({ t: 'bt-alive', turn: btTurn })
+      render()
+    }, 500)
+    return
+  }
   const turn = st.live
   const ok = await bridge.audioControl(true, AudioInputSource.Glasses)
   if (st.live !== turn && recordingOrigin !== null) return
@@ -909,7 +1030,7 @@ async function startTalk(origin: 'launch' | 'hold' = 'hold') {
     send({ t: 'cancel' })
     return render()
   }
-  glassesMicReady = true
+  inputReady = true
   render()
   talkTimer = setInterval(() => {
     if (st.phase !== 'listening' && st.phase !== 'starting') {
@@ -940,7 +1061,7 @@ async function stopTalk(sendIt: boolean) {
   launchSilence = null
   if (talkTimer) clearInterval(talkTimer)
   talkTimer = null
-  await bridge.audioControl(false)
+  if (!useBt) await bridge.audioControl(false)
   // A disconnect/error or a different turn may arrive while the bridge stops
   // capture. Do not overwrite that state or submit the stale turn afterward.
   if (pendingStopIntent !== intent) return
@@ -950,18 +1071,19 @@ async function stopTalk(sendIt: boolean) {
   st.stoppedAt = performance.now()
   // A brush of the touchpad records next to nothing, and ChatGPT answers that
   // with an empty transcript: drop it instead.
-  if (sendIt && st.stoppedAt - st.talkStartedAt < MIN_TALK_MS) {
+  if (sendIt && ((useBt && (!inputReady || st.phase !== 'listening')) || st.stoppedAt - st.talkStartedAt < MIN_TALK_MS)) {
     sendIt = false
     flash('Too short; cancelled · Hold to talk')
   }
   if (sendIt) {
-    send({ t: 'stop', frames: st.frames, talkMs: Math.round(st.stoppedAt - st.talkStartedAt) })
+    send(useBt ? { t: 'bt-stop', turn: btTurn }
+      : { t: 'stop', frames: st.frames, talkMs: Math.round(st.stoppedAt - st.talkStartedAt) })
     st.phase = 'waiting'
     st.detail = 'Finishing dictation'
     // Ticks the waiting/replying clock on the status line only.
     const tick = setInterval(() => (st.phase === 'waiting' || st.phase === 'replying' ? render() : clearInterval(tick)), 500)
   } else {
-    send({ t: 'cancel' })
+    send(useBt ? { t: 'bt-cancel', turn: btTurn } : { t: 'cancel' })
     st.live = null
     st.phase = 'idle'
   }
@@ -1011,6 +1133,7 @@ bridge.onEvenHubEvent(event => {
     return
   }
   if (event.audioEvent) {
+    if (useBt) return
     if (recordingOrigin !== null && (st.phase === 'starting' || st.phase === 'listening')) {
       st.frames++
       const pcm = new Uint8Array(event.audioEvent.audioPcm)

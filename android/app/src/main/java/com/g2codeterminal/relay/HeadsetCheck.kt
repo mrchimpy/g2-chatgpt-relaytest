@@ -46,9 +46,9 @@ internal data class Headset(val sink: AudioDeviceInfo, val source: AudioDeviceIn
 }
 
 /**
- * A short foreground-only meter. Only a local phone button can construct it.
- * It has no WebSocket, browser, file or audio-output dependency. No audio
- * leaves this worker. Android exposes the real route only AFTER startRecording.
+ * One recorder per turn, shared by the isolated meter and the paired live
+ * companion. Only live turns supply a packet sink. Android exposes the real
+ * route only after startRecording. Check it on both sides of each read.
  */
 @TargetApi(31)
 internal class HeadsetCheck(
@@ -57,6 +57,7 @@ internal class HeadsetCheck(
     private val level: (Int) -> Unit,
     private val finished: (String) -> Unit,
     private val allowStartupWait: Boolean,
+    private val deliver: ((BtPcm.Packet) -> Boolean)? = null,
 ) {
     private val thread = HandlerThread("G2 microphone check").apply { start() }
     private val worker = Handler(thread.looper)
@@ -73,6 +74,9 @@ internal class HeadsetCheck(
     private var retries = 0
     private var loggedPending = false
     private var lastLevel = 0L
+    private val encoder = if (deliver != null) BtPcm() else null
+    private var discardPending = false
+    private var sentSamples = 0
 
     private val devices = object : AudioDeviceCallback() {
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
@@ -92,7 +96,7 @@ internal class HeadsetCheck(
         worker.post {
             guarded {
                 if (audio.mode != AudioManager.MODE_NORMAL || audio.isMicrophoneMute ||
-                    Headset.discover(audio)?.pair != headset.pair) {
+                    (deliver == null && Headset.discover(audio)?.pair != headset.pair)) {
                     close("unavailable")
                     return@guarded
                 }
@@ -109,6 +113,21 @@ internal class HeadsetCheck(
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
         worker.postAtFrontOfQueue { close("cancelled") }
+    }
+
+    // Serialize submission with reads, cancellation and routing callbacks.
+    // A final verification failure must cancel the browser dictation.
+    fun submit() {
+        if (deliver == null || stopped.get()) return
+        worker.post {
+            guarded {
+                val r = record ?: return@guarded close("no_recording")
+                inspect(r)
+                if (stopped.get()) return@guarded
+                if (verifiedAt == null || sentSamples < 6400) return@guarded close("too_short")
+                close("submit")
+            }
+        }
     }
 
     private inline fun guarded(action: () -> Unit) {
@@ -147,7 +166,10 @@ internal class HeadsetCheck(
             "configPresent=${config != null} configured=${config?.input?.type?.let(::profile)} " +
             "silenced=${config?.silenced} retries=$retries sinceStartMs=$elapsed")
         when (verdict) {
-            Verdict.PENDING_CONFIG -> loggedPending = true
+            Verdict.PENDING_CONFIG -> {
+                loggedPending = true
+                discardPending = true
+            }
             Verdict.READY -> {
                 verifiedAt = now
                 Log.i(MIC_TAG, "verified input=BT profile=${profile(headset.source.type)} " +
@@ -200,14 +222,23 @@ internal class HeadsetCheck(
             worker.postDelayed({ retries++; poll() }, minOf(25L, remaining))
             return@guarded
         }
-        if (now - verified >= 15_000L) return@guarded close("complete")
+        if (deliver == null && now - verified >= 15_000L) return@guarded close("complete")
+        if (deliver != null && now - verified >= 63_000L) return@guarded close("timeout")
 
         val n = r.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING)
         if (n < 0) return@guarded close("read_error")
         inspect(r)
         if (stopped.get()) return@guarded
-        // Discard startup buffers. Report only a scalar level to the phone.
-        if (n > 0 && now - verified >= 300 && now - lastLevel >= 200) {
+        if (deliver != null && n > 0) {
+            // Empty the recorder backlog after a pending configuration. No
+            // startup samples from that interval enter the live browser stream.
+            if (!discardPending) {
+                if (!deliver(encoder!!.encode(samples, n))) return@guarded close("delivery_failed")
+                sentSamples += n
+                lastLevel = now
+            }
+        } else if (n > 0 && now - verified >= 300 && now - lastLevel >= 200) {
+            // Only the foreground diagnostic meter reports a level to the phone.
             var power = 0.0
             for (i in 0 until n) power += samples[i].toDouble() * samples[i]
             val db = (10 * log10((power / n).coerceAtLeast(1.0) / (32768.0 * 32768.0))).toInt()
@@ -216,7 +247,8 @@ internal class HeadsetCheck(
         }
         samples.fill(0)
         if (now - maxOf(verified, lastLevel) > 2000) return@guarded close("no_frames")
-        worker.postDelayed({ poll() }, 80)
+        if (discardPending && n < samples.size) discardPending = false
+        worker.postDelayed({ poll() }, if (deliver == null) 80 else if (discardPending) 5 else 40)
     }
 
     private fun close(reason: String) {

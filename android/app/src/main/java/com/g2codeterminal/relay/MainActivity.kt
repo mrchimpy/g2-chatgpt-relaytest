@@ -33,6 +33,7 @@ class MainActivity : Activity() {
     private val checkOnly get() = packageName.endsWith(".btcheck")
     private var localServer: Broker? = null
     private lateinit var testButton: Button
+    private lateinit var inputButton: Button
     private val onStatus: () -> Unit = { render() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -41,7 +42,6 @@ class MainActivity : Activity() {
             buildCheckScreen()
             return
         }
-        startForegroundService(Intent(this, RelayService::class.java))
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
@@ -54,7 +54,10 @@ class MainActivity : Activity() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            if (Build.VERSION.SDK_INT >= 31) addView(button("BT test") { offerCheck() })
+            if (Build.VERSION.SDK_INT >= 31) {
+                inputButton = button("BT off") { configureBluetooth() }
+                addView(inputButton)
+            }
             addView(battery)
             addView(button("Reload") { Relay.session?.reload() })
             addView(button("Exit") {
@@ -110,8 +113,36 @@ class MainActivity : Activity() {
             server.start()
             return
         }
+        command(RelayService.VISIBLE)
         Relay.listeners += onStatus
         render()
+    }
+
+    private fun command(action: String) {
+        startForegroundService(Intent(this, RelayService::class.java).setAction(action))
+    }
+
+    private fun configureBluetooth() {
+        if (Relay.status.bluetooth != "off") {
+            command(RelayService.DISABLE)
+            return
+        }
+        if (Relay.status.glasses || !Relay.status.page) {
+            Toast.makeText(this, "Exit My Relay and wait for the ChatGPT page to connect first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Use earbuds for My Relay?")
+            .setMessage("Allow microphone access, then open My Relay within 90 seconds to pair the next local plugin. " +
+                "The plugin starts dictation automatically, including when locked. Verified headset audio goes to your " +
+                "ChatGPT session. Without a headset the glasses record. Android may briefly switch to the phone mic if " +
+                "the route changes. Tap BT on to disable and forget this pairing.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Enable") { _, _ ->
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    command(RelayService.PAIR)
+                } else requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 3)
+            }.show()
     }
 
     // The side-by-side build deliberately opens no Gecko session, does not
@@ -171,6 +202,10 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
+        if (code == 3 && !checkOnly && !isFinishing && !isDestroyed) {
+            if (results.singleOrNull() == PackageManager.PERMISSION_GRANTED) command(RelayService.PAIR)
+            else Toast.makeText(this, "Bluetooth disabled. G2 dictation is still available.", Toast.LENGTH_LONG).show()
+        }
         if (code != 2) return
         if (results.singleOrNull() == PackageManager.PERMISSION_GRANTED) armCheck()
         else Toast.makeText(this, "Bluetooth check cancelled. G2 chat needs no phone mic permission.", Toast.LENGTH_LONG).show()
@@ -211,6 +246,11 @@ class MainActivity : Activity() {
 
     private fun render() {
         statusText.text = statusLine(Relay.status)
+        if (::inputButton.isInitialized) inputButton.text = when (Relay.status.bluetooth) {
+            "pairing" -> "Pairing…"
+            "on" -> "BT on"
+            else -> "BT off"
+        }
         val exempt = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
         battery.visibility = if (exempt) View.GONE else View.VISIBLE
         val current = Relay.session
