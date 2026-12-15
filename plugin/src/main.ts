@@ -692,10 +692,13 @@ const PCM_WINDOW_MS = 20
 const PCM_WINDOW_SAMPLES = PCM_SAMPLES_PER_MS * PCM_WINDOW_MS
 const PCM_GAP_MS = 500
 const SPEECH_ARM_MS = 200
+const SPEECH_RESUME_MS = 200
+const MIN_SPEECH_DBFS = -44
 
 class LaunchSilenceDetector {
   private noiseDb = -58
   private evidenceMs = 0
+  private resumeEvidenceMs = 0
   private armed = false
   private quietMs = 0
   private quietSince: number | null = null
@@ -719,6 +722,7 @@ class LaunchSilenceDetector {
     this.resetQuiet()
     this.resetWindow()
     this.evidenceMs = 0
+    this.resumeEvidenceMs = 0
     this.lastAudioAt = null
   }
 
@@ -753,34 +757,45 @@ class LaunchSilenceDetector {
       const db = 10 * Math.log10(variance)
       this.resetWindow()
 
-      // Hysteresis: a stronger signal arms detection, while quieter activity
-      // still interrupts the countdown. Adapt the floor on background only,
-      // never by averaging a loud spoken passage into the background.
-      const speechDb = Math.max(-44, this.noiseDb + 12)
-      const quietDb = Math.max(-48, this.noiseDb + 8)
-      if (!this.armed) {
-        if (db >= speechDb) this.evidenceMs += PCM_WINDOW_MS
-        else this.evidenceMs = Math.max(0, this.evidenceMs - PCM_WINDOW_MS)
-        if (this.evidenceMs >= SPEECH_ARM_MS) this.armed = true
-      }
-      if (db < quietDb || (!this.armed && db < speechDb)) {
+      // Keep the adaptive floor conservative. Both onset and resumption
+      // require the stronger threshold; lower background energy alone must
+      // not reset an armed countdown.
+      const speechDb = Math.max(MIN_SPEECH_DBFS, this.noiseDb + 12)
+      const backgroundDb = Math.max(-48, this.noiseDb + 8)
+      if (db < backgroundDb || (!this.armed && db < speechDb)) {
         const target = Math.max(-80, Math.min(-35, db))
         this.noiseDb += (target - this.noiseDb) * (target < this.noiseDb ? 0.05 : 0.015)
       }
 
-      if (!this.armed || db >= quietDb) {
+      if (!this.armed) {
+        if (db >= speechDb) this.evidenceMs += PCM_WINDOW_MS
+        else this.evidenceMs = Math.max(0, this.evidenceMs - PCM_WINDOW_MS)
+        if (this.evidenceMs >= SPEECH_ARM_MS) this.armed = true
         this.resetQuiet()
-      } else {
-        // Timestamp each window within a batched event, not just the event
-        // itself. Partial windows are carried into the next valid packet.
-        const endAt = now - (count - i - 1) / PCM_SAMPLES_PER_MS
-        if (this.quietSince === null) this.quietSince = endAt - PCM_WINDOW_MS
-        this.quietMs += PCM_WINDOW_MS
+        continue
       }
+
+      if (db >= speechDb) {
+        // A breath, click or other brief loud event pauses the countdown,
+        // but only 200 ms of consecutive qualifying windows resets it.
+        // Do not submit while a possible speech onset is being evaluated.
+        this.resumeEvidenceMs = Math.min(SPEECH_RESUME_MS, this.resumeEvidenceMs + PCM_WINDOW_MS)
+        if (this.resumeEvidenceMs >= SPEECH_RESUME_MS) this.resetQuiet()
+        continue
+      }
+
+      // Brief activity did not qualify as resumed speech. Preserve the
+      // accumulated quiet time, excluding the louder candidate windows.
+      this.resumeEvidenceMs = 0
+      // Timestamp each window within a batched event, not just the event
+      // itself. Partial windows are carried into the next valid packet.
+      const endAt = now - (count - i - 1) / PCM_SAMPLES_PER_MS
+      if (this.quietSince === null) this.quietSince = endAt - PCM_WINDOW_MS
+      this.quietMs += PCM_WINDOW_MS
     }
-    // Evaluate only after the entire packet: a loud tail in this packet must
-    // be allowed to reset a countdown that would have expired mid-packet.
-    return this.remainingMs(now) === 0
+    // Evaluate only after the entire packet. A candidate onset at the
+    // deadline must either resolve as brief noise or reset the countdown.
+    return this.resumeEvidenceMs === 0 && this.remainingMs(now) === 0
   }
 }
 
