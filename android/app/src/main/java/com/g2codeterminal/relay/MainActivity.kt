@@ -165,7 +165,7 @@ class MainActivity : Activity() {
 
     private fun armCheck() {
         if (Build.VERSION.SDK_INT >= 31 && !isFinishing && !isDestroyed) {
-            check = PhoneCheck(this).also { it.arm() }
+            check = PhoneCheck(this, allowStartupWait = checkOnly).also { it.arm() }
         }
     }
 

@@ -2,13 +2,17 @@
 
 This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID stays the same. Version 0.6.0 adds a separate local Bluetooth check to the loopback protocol.
 
-Use Even Hub plugin 0.6.0 with the Android 0.6.0 check build (versionCode 21) for testing. You can keep Android 0.5.3 for regular chat.
+Use Even Hub plugin 0.6.0 with **G2 Relay BT Test 0.6.0.1** (versionCode 22). Keep Android 0.5.3 for regular chat. If you already have plugin 0.6.0, no Even Hub update is needed.
 
-## Bluetooth check in 0.6.0
+## Bluetooth check in 0.6.0.1
+
+Only the separate test app can wait for a missing Android recording configuration. The 500 ms deadline starts when `startRecording()` returns. The meter checks again every 25 ms while the selected Bluetooth output, actual input route and all active microphones match. It reads no samples until the configuration also confirms the input and the client is unsilenced. An unknown or conflicting route stops the check immediately. Once verified, any missing configuration stops it too.
+
+If replacing a test APK signed with a different certificate, uninstall only **G2 Relay BT Test** (`com.g2codeterminal.relay.btcheck`). Then install the new test APK. For a retest, repeat the live check first and disconnect the headset on a second run only after the first run succeeds.
 
 ### Keep the working companion installed
 
-Use the **g2-relay-bt-test** artifact to install **G2 Relay BT Test** alongside the signed-in app. Its application ID ends in `.btcheck`. It uses the same microphone check as the regular 0.6.0 companion, opens no browser and has no foreground service. Each app needs the same loopback port, so run one at a time.
+Use the **g2-relay-bt-test** artifact to install **G2 Relay BT Test** alongside the signed-in app. Its application ID ends in `.btcheck`. It opens no browser and has no foreground service. Each app needs the same loopback port, so run one at a time.
 
 1. Update the private glasses beta to 0.6.0 and install the separate test APK. Keep the existing companion installed.
 2. Exit the plugin on the glasses. In the original Android companion, tap **Exit**. Open **G2 Relay BT Test**. If it reports a port conflict, exit both apps, then reopen only the test app.
@@ -34,12 +38,12 @@ The separate **g2-relay-android-en** artifact is the full companion. Use that bu
 For targeted logs in Termux, choose the device serial from the first column of `adb devices -l` and run the following.
 
 ```sh
-adb -s "YOUR_DEVICE_SERIAL" logcat -v time -T 1 G2RelayMic:I '*:S' | tee /sdcard/Download/G2Relay-mic.txt
+adb -s "YOUR_DEVICE_SERIAL" logcat -v time -T 1 G2RelayMic:I '*:S' | tee /sdcard/Download/G2Relay-mic-0.6.0.1.txt
 ```
 
 The dedicated tag contains route types, eligibility, timing and stop reasons. Avoid sharing unfiltered relay logs because those can include conversation history. The companion uses the selected SCO or LE headset for the local meter only. It checks the communication device, actual input routes, recording configuration and active microphones before and after each read. Unknown or changing routes abort the check. A launch ID distinguishes retries and grants no recording permissions. Only the phone's Start button can start the check. A test socket can only end its own check.
 
-Run `npm test` and `npm run build` under `plugin/`. Run `./gradlew testDebugUnitTest assembleDebug assembleBtCheck` under `android/`. Simulated routes, gesture tests and successful builds cannot establish how a particular handset routes Bluetooth or how well the earbuds reject competing voices.
+Run `npm test` and `npm run build` under `plugin/`. Run `./gradlew testDebugUnitTest testBtCheckUnitTest assembleDebug assembleBtCheck` under `android/`. Simulated routes, gesture tests and successful builds cannot establish how a particular handset routes Bluetooth or how well the earbuds reject competing voices.
 
 ## GitHub Actions
 

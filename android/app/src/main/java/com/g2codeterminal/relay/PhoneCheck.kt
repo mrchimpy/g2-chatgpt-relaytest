@@ -16,7 +16,7 @@ import org.json.JSONObject
 /** All UI and lifetime decisions run on the main thread. Only the Start
  * button below can open AudioRecord, even on a forged loopback connection. */
 @TargetApi(31)
-internal class PhoneCheck(private val activity: Activity) {
+internal class PhoneCheck(private val activity: Activity, private val allowStartupWait: Boolean) {
     private val main = Handler(Looper.getMainLooper())
     private val audio = activity.getSystemService(AudioManager::class.java)
     private val dialog = AlertDialog.Builder(activity)
@@ -75,7 +75,7 @@ internal class PhoneCheck(private val activity: Activity) {
                 main.postDelayed({ finish("lost", "Bluetooth check timed out.") }, 25_000)
                 dialog.setMessage("Checking the Bluetooth input…")
                 Log.i(MIC_TAG, "phone confirmed requested=BT type=${headset.source.type}")
-                capture = HeadsetCheck(audio, headset, ::level, ::complete).also { it.start() }
+                capture = HeadsetCheck(audio, headset, ::level, ::complete, allowStartupWait).also { it.start() }
             }
         }
     }

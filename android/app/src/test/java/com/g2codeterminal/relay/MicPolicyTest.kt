@@ -5,8 +5,10 @@ import android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER
 import android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
 import android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
 import android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC
+import com.g2codeterminal.relay.MicPolicy.Configuration
 import com.g2codeterminal.relay.MicPolicy.Port
 import com.g2codeterminal.relay.MicPolicy.Mic
+import com.g2codeterminal.relay.MicPolicy.Verdict
 import com.g2codeterminal.relay.MicSessions.Mode
 import org.junit.Assert.*
 import org.junit.Test
@@ -42,7 +44,50 @@ class MicPolicyTest {
     private fun ok(
         output: Port? = out, routed: List<Port> = listOf(input), config: Port? = input,
         mics: List<Mic> = listOf(Mic(input.id, input.type)), silent: Boolean = false,
-    ) = MicPolicy.verified(pair, output, routed, config, mics, silent)
+    ) = MicPolicy.assess(pair, output, routed, mics, Configuration(config, silent), null) == Verdict.READY
+
+    private fun checkInput(
+        ms: Long?, config: Configuration? = null, output: Port? = out, routed: List<Port> = listOf(input),
+        mics: List<Mic> = listOf(Mic(input.id, input.type)),
+    ) = MicPolicy.assess(pair, output, routed, mics, config, ms)
+
+    @Test fun initialMissingConfigurationHasOneBoundedWindow() {
+        val ready = Configuration(input, false)
+        assertEquals(Verdict.READY, checkInput(0, ready))
+        for (ms in listOf(0L, 25L, 300L, 499L)) {
+            assertEquals(Verdict.PENDING_CONFIG, checkInput(ms))
+            assertEquals(Verdict.READY, checkInput(ms, ready))
+        }
+        for (ms in listOf(500L, 501L, 8000L)) {
+            assertEquals(Verdict.CONFIG_TIMEOUT, checkInput(ms))
+            assertEquals(Verdict.CONFIG_TIMEOUT, checkInput(ms, ready))
+        }
+    }
+
+    @Test fun noRetryWhenAnActiveConfigurationDisappearsOrWaitingIsDisabled() {
+        assertEquals(Verdict.READY, checkInput(null, Configuration(input, false)))
+        assertEquals(Verdict.CONFIG_MISSING, checkInput(null))
+    }
+
+    @Test fun missingConfigurationNeverMasksUnverifiedBluetoothEvidence() {
+        assertEquals(Verdict.OUTPUT_MISMATCH, checkInput(0, output = null))
+        assertEquals(Verdict.OUTPUT_MISMATCH, checkInput(50, output = out.copy(id = 2)))
+        for (routes in listOf(emptyList(), listOf(phone), listOf(input, phone), listOf(input.copy(id = 19)))) {
+            assertEquals(Verdict.ROUTE_MISMATCH, checkInput(25, routed = routes))
+        }
+        val builtIn = Mic(phone.id, phone.type)
+        val bt = Mic(input.id, input.type)
+        for (mics in listOf(emptyList(), listOf(builtIn), listOf(bt, builtIn), listOf(bt.copy(id = 12)))) {
+            assertEquals(Verdict.MIC_MISMATCH, checkInput(75, mics = mics))
+        }
+    }
+
+    @Test fun existingButInvalidConfigurationAlwaysStopsImmediately() {
+        for (device in listOf(null, phone, input.copy(id = 19), input.copy(address = "other"))) {
+            assertEquals(Verdict.CONFIG_MISMATCH, checkInput(0, Configuration(device, false)))
+        }
+        assertEquals(Verdict.CLIENT_SILENCED, checkInput(0, Configuration(input, true)))
+    }
 
     @Test fun allActiveEvidenceMustAgree() {
         assertTrue(ok())

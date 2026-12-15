@@ -15,6 +15,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.g2codeterminal.relay.MicPolicy.Verdict
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.log10
 
@@ -55,6 +56,7 @@ internal class HeadsetCheck(
     private val headset: Headset,
     private val level: (Int) -> Unit,
     private val finished: (String) -> Unit,
+    private val allowStartupWait: Boolean,
 ) {
     private val thread = HandlerThread("G2 microphone check").apply { start() }
     private val worker = Handler(thread.looper)
@@ -66,7 +68,10 @@ internal class HeadsetCheck(
     private var closed = false
     private val samples = ShortArray(3200)
     private val started = SystemClock.elapsedRealtime()
-    private var verifiedAt = 0L
+    private var recordingStarted = 0L
+    private var verifiedAt: Long? = null
+    private var retries = 0
+    private var loggedPending = false
     private var lastLevel = 0L
 
     private val devices = object : AudioDeviceCallback() {
@@ -78,9 +83,9 @@ internal class HeadsetCheck(
         if (record != null && device?.id != headset.sink.id) close("communication_changed")
     }
     private val routing = AudioRouting.OnRoutingChangedListener {
-        if (!closed && !stopped.get()) guarded {
-            if (record?.let { verified(it) } != true) close("input_changed")
-        }
+        // Only poll schedules retries. Callbacks can reject or verify the same
+        // recorder, but cannot restart the window or create a second poll loop.
+        guarded { record?.let { inspect(it) } }
     }
 
     fun start() {
@@ -117,23 +122,39 @@ internal class HeadsetCheck(
 
     // The requested communication device is an OUTPUT. Require its paired
     // Bluetooth INPUT independently, including the Android 16 multi-route API.
-    private fun verified(r: AudioRecord): Boolean {
-        if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING || audio.isMicrophoneMute ||
-            audio.mode != AudioManager.MODE_IN_COMMUNICATION) return false
-        val config = r.activeRecordingConfiguration ?: run {
-            Log.w(MIC_TAG, "missing active recording configuration")
-            return false
-        }
+    private fun inspect(r: AudioRecord) {
+        if (stopped.get()) return close("cancelled")
+        if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) return close("recorder_stopped")
+        if (audio.isMicrophoneMute) return close("microphone_muted")
+        if (audio.mode != AudioManager.MODE_IN_COMMUNICATION) return close("mode_changed")
+        val output = audio.communicationDevice?.port()
         val routes = if (Build.VERSION.SDK_INT >= 36) r.routedDevices else listOfNotNull(r.routedDevice)
         val mics = r.activeMicrophones
-        val input = config.audioDevice?.port()
-        val ok = MicPolicy.verified(
-            headset.pair, audio.communicationDevice?.port(), routes.map { it.port() },
-            input, mics.map { MicPolicy.Mic(it.id, it.type) }, config.isClientSilenced,
+        val config = r.activeRecordingConfiguration?.let {
+            MicPolicy.Configuration(it.audioDevice?.port(), it.isClientSilenced)
+        }
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = now - recordingStarted
+        val verdict = MicPolicy.assess(
+            headset.pair, output, routes.map { it.port() }, mics.map { MicPolicy.Mic(it.id, it.type) },
+            config, if (allowStartupWait && verifiedAt == null) elapsed else null,
         )
-        if (!ok) Log.w(MIC_TAG, "route rejected routed=${routes.map { profile(it.type) }} " +
-            "configured=${input?.type?.let(::profile)} mics=${mics.map { profile(it.type) }} silenced=${config.isClientSilenced}")
-        return ok
+        if (verdict == Verdict.READY && verifiedAt != null) return
+        if (verdict == Verdict.PENDING_CONFIG && loggedPending) return
+        // Types only. Never log names, addresses, microphone IDs or audio.
+        Log.i(MIC_TAG, "check=$verdict output=${output?.type?.let(::profile)} " +
+            "routed=${routes.map { profile(it.type) }} mics=${mics.map { profile(it.type) }} " +
+            "configPresent=${config != null} configured=${config?.input?.type?.let(::profile)} " +
+            "silenced=${config?.silenced} retries=$retries sinceStartMs=$elapsed")
+        when (verdict) {
+            Verdict.PENDING_CONFIG -> loggedPending = true
+            Verdict.READY -> {
+                verifiedAt = now
+                Log.i(MIC_TAG, "verified input=BT profile=${profile(headset.source.type)} " +
+                    "setupMs=${now - started} configWaitMs=$elapsed retries=$retries")
+            }
+            else -> close(verdict.name.lowercase())
+        }
     }
 
     @SuppressLint("MissingPermission") // checked by the foreground activity at confirmation
@@ -153,30 +174,40 @@ internal class HeadsetCheck(
         if (stopped.get() || audio.communicationDevice?.port() != headset.pair.sink ||
             audio.getDevices(AudioManager.GET_DEVICES_INPUTS).none { it.port() == headset.pair.source }) return null
         r.startRecording()
+        recordingStarted = SystemClock.elapsedRealtime()
         return r
     }
 
     private fun poll(): Unit = guarded {
+        if (record == null) {
+            val output = audio.communicationDevice?.port()
+            val setupMs = SystemClock.elapsedRealtime() - started
+            if (output != headset.pair.sink) {
+                if (setupMs >= 8000L) return@guarded close("output_missing")
+                worker.postDelayed({ poll() }, 50)
+                return@guarded
+            }
+            Log.i(MIC_TAG, "communication=${profile(output.type)} setupMs=$setupMs")
+        }
+        val r = record ?: openInput() ?: return@guarded close("input_refused")
+        inspect(r)
+        if (stopped.get()) return@guarded
         val now = SystemClock.elapsedRealtime()
-        val correctOutput = audio.communicationDevice?.port() == headset.pair.sink
-        if (!correctOutput && record == null && now - started < 8000L) {
-            worker.postDelayed({ poll() }, 50)
+        val verified = verifiedAt
+        if (verified == null) {
+            val remaining = MicPolicy.CONFIG_WINDOW_MS - (now - recordingStarted)
+            if (remaining <= 0L) return@guarded close("config_timeout")
+            worker.postDelayed({ retries++; poll() }, minOf(25L, remaining))
             return@guarded
         }
-        if (!correctOutput) return@guarded close("output_missing")
-        val r = record ?: openInput() ?: return@guarded close("input_refused")
-        if (!verified(r) || stopped.get()) return@guarded close("input_unverified")
-        if (verifiedAt == 0L) {
-            verifiedAt = SystemClock.elapsedRealtime()
-            Log.i(MIC_TAG, "verified input=BT profile=${profile(headset.source.type)} setupMs=${verifiedAt - started}")
-        } else if (now - verifiedAt >= 15_000L) {
-            return@guarded close("complete")
-        }
+        if (now - verified >= 15_000L) return@guarded close("complete")
 
         val n = r.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING)
-        if (n < 0 || !verified(r) || stopped.get()) return@guarded close("input_lost")
+        if (n < 0) return@guarded close("read_error")
+        inspect(r)
+        if (stopped.get()) return@guarded
         // Discard startup buffers. Report only a scalar level to the phone.
-        if (n > 0 && now - verifiedAt >= 300 && now - lastLevel >= 200) {
+        if (n > 0 && now - verified >= 300 && now - lastLevel >= 200) {
             var power = 0.0
             for (i in 0 until n) power += samples[i].toDouble() * samples[i]
             val db = (10 * log10((power / n).coerceAtLeast(1.0) / (32768.0 * 32768.0))).toInt()
@@ -184,7 +215,7 @@ internal class HeadsetCheck(
             main.post { if (!stopped.get()) level(db) }
         }
         samples.fill(0)
-        if (now - maxOf(verifiedAt, lastLevel) > 2000) return@guarded close("no_frames")
+        if (now - maxOf(verified, lastLevel) > 2000) return@guarded close("no_frames")
         worker.postDelayed({ poll() }, 80)
     }
 
@@ -203,7 +234,7 @@ internal class HeadsetCheck(
         runCatching { audio.removeOnCommunicationDeviceChangedListener(communication) }
         if (requested) runCatching { audio.clearCommunicationDevice() }
         if (changedMode) runCatching { audio.mode = AudioManager.MODE_NORMAL }
-        Log.i(MIC_TAG, "capture closed reason=$reason elapsedMs=${SystemClock.elapsedRealtime() - started}")
+        Log.i(MIC_TAG, "capture closed reason=$reason elapsedMs=${SystemClock.elapsedRealtime() - started} retries=$retries")
         thread.quitSafely()
         main.post { finished(reason) }
     }

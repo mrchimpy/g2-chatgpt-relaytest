@@ -53,6 +53,13 @@ internal object MicPolicy {
     data class Port(val id: Int, val type: Int, val address: String)
     data class Mic(val id: Int, val type: Int)
     data class Pairing(val sink: Port, val source: Port)
+    data class Configuration(val input: Port?, val silenced: Boolean)
+
+    const val CONFIG_WINDOW_MS = 500L
+    enum class Verdict {
+        READY, PENDING_CONFIG, CONFIG_TIMEOUT, CONFIG_MISSING, CONFIG_MISMATCH,
+        OUTPUT_MISMATCH, ROUTE_MISMATCH, MIC_MISMATCH, CLIENT_SILENCED,
+    }
 
     // SCO and LE headsets only. A2DP playback is not evidence of an input.
     fun headset(type: Int) = type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
@@ -68,10 +75,21 @@ internal object MicPolicy {
         return Pairing(sink, source)
     }
 
-    fun verified(
-        pair: Pairing, output: Port?, routed: List<Port>, configured: Port?,
-        activeMics: List<Mic>, silenced: Boolean,
-    ): Boolean = headset(pair.source.type) && !silenced && output == pair.sink &&
-        routed.singleOrNull() == pair.source && configured == pair.source &&
-        activeMics.isNotEmpty() && activeMics.all { it.id == pair.source.id && it.type == pair.source.type }
+    // Pass startupMs only on the isolated meter before its first verification.
+    // A present configuration with no device is a mismatch, never a reason to wait.
+    fun assess(
+        pair: Pairing, output: Port?, routed: List<Port>, activeMics: List<Mic>,
+        config: Configuration?, startupMs: Long?,
+    ): Verdict = when {
+        output != pair.sink -> Verdict.OUTPUT_MISMATCH
+        !headset(pair.source.type) || routed.singleOrNull() != pair.source -> Verdict.ROUTE_MISMATCH
+        activeMics.isEmpty() || activeMics.any { it.id != pair.source.id || it.type != pair.source.type } ->
+            Verdict.MIC_MISMATCH
+        config?.silenced == true -> Verdict.CLIENT_SILENCED
+        config != null && config.input != pair.source -> Verdict.CONFIG_MISMATCH
+        startupMs != null && startupMs >= CONFIG_WINDOW_MS -> Verdict.CONFIG_TIMEOUT
+        config != null -> Verdict.READY
+        startupMs != null -> Verdict.PENDING_CONFIG
+        else -> Verdict.CONFIG_MISSING
+    }
 }

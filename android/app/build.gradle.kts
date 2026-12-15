@@ -25,6 +25,7 @@ android {
         create("btCheck") {
             initWith(getByName("debug"))
             applicationIdSuffix = ".btcheck"
+            versionNameSuffix = ".1"
             manifestPlaceholders["relayLabel"] = "G2 Relay BT Test"
         }
     }
@@ -32,6 +33,12 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("btCheck")) { variant ->
+        variant.outputs.forEach { it.versionCode.set(22) }
     }
 }
 
