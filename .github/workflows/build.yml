@@ -16,10 +16,16 @@ on:
         description: Existing Even Hub display name (optional)
         required: false
         type: string
+      build_android:
+        description: Also build the Android APK
+        required: false
+        default: true
+        type: boolean
 permissions:
   contents: read
 jobs:
   android:
+    if: github.event_name != 'workflow_dispatch' || inputs.build_android
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -70,10 +76,11 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: plugin/package-lock.json
-      - name: Install dependencies and check types
+      - name: Install dependencies, test gestures and build
         working-directory: plugin
         run: |
           npm ci
+          npm test
           npm run build
       - name: Package for existing beta
         if: env.EVEN_PACKAGE_ID != ''

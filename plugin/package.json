@@ -1,13 +1,14 @@
 {
   "name": "g2-chatgpt-relay-plugin",
   "private": true,
-  "version": "0.5.2",
+  "version": "0.5.3",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
     "pack": "npm run build && evenhub pack app.json dist -o chatrelay.ehpk",
     "simulate": "node node_modules/@evenrealities/evenhub-simulator/bin/index.js http://localhost:5173",
     "qr": "evenhub qr --port 5173"
