@@ -76,7 +76,7 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: plugin/package-lock.json
-      - name: Install dependencies, test gestures and build
+      - name: Install dependencies, test menu and build
         working-directory: plugin
         run: |
           npm ci

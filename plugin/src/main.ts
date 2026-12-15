@@ -4,15 +4,15 @@
 //   hold          push to talk: talking while the press lasts
 //   swipe up/down scroll the conversation by a screen
 //   double tap    menu (while talking: cancel)
-//   tap then hold close the HUD immediately (when not talking)
+//   menu Exit    close the HUD immediately; first item is selected by default
 // Talking waits until the reply has finished: a turn started over a streaming
 // reply took that reply for its own. Every start carries the conversation the
 // glasses show, and the page refuses it if another one is open (then sends
 // its own), so a turn never lands in a conversation the glasses don't show.
 // Refresh in the menu asks the page to drop a stuck turn and resend the
 // conversation; if it doesn't answer, the app reloads chatgpt.com.
-// A tap arms a short exit-gesture window, except while recording, when it
-// retains the existing fallback for a lost hold-release event.
+// A tap does nothing, except end a talk whose release got lost.
+// Leave tap-then-hold to the firmware's native contextual menu.
 //
 // The screen has three text containers: a dim status line, the conversation
 // and a dimmer hint line. Only the visible screen of the conversation is ever
@@ -38,7 +38,6 @@ import {
   OsEventTypeList,
   AudioInputSource,
 } from '@evenrealities/even_hub_sdk'
-import { TapHoldExit } from './tap-hold.ts'
 
 const params = new URL(location.href).searchParams
 const BROKER = `ws://${params.get('broker') ?? '127.0.0.1:8777'}/?role=glasses`
@@ -124,7 +123,6 @@ const st = {
   notice: '', // one-off hint, e.g. why a talk was dropped
 }
 
-const tapHoldExit = new TapHoldExit()
 let closingHud = false
 
 // --- wrapping ----------------------------------------------------------------
@@ -277,9 +275,9 @@ function hintLine(): string {
       return 'Release: send · 2 taps: cancel'
     case 'waiting':
     case 'replying':
-      return 'Swipe · 2 taps menu · Tap+hold exit'
+      return 'Swipe: scroll · 2 taps: menu'
     default:
-      return 'Hold talk · Swipe · 2 taps menu · Tap+hold exit'
+      return 'Hold: talk · Swipe: scroll · 2 taps: menu'
   }
 }
 
@@ -313,15 +311,15 @@ function render() {
 }
 
 // --- menu and chat list ------------------------------------------------------
-// The firmware's own contextual menu doesn't open on the G2 (experiment 6), so
-// the menu is a page of its own with a system list. The list moves its
-// selection without telling us, so it can't wrap around: Exit sits near the top.
+// Keep the relay's double-tap menu separate from the firmware's contextual
+// menu. Put Exit first so a single tap on the default selection closes it.
+const EXIT_MENU_ITEM = { name: 'Exit', run: () => void closeHudImmediately() }
 const MENU: ListPage = {
   title: 'Menu',
   items: [
+    EXIT_MENU_ITEM,
     { name: 'New chat', run: () => newChat() },
     { name: 'Chat history', run: () => listChats() },
-    { name: 'Exit', run: () => void bridge.shutDownPageContainer(1) },
     { name: 'Refresh', run: () => refresh() },
     { name: 'Jump to latest turn', run: () => showLatestTurn() },
     { name: 'Go to beginning', run: () => void ((st.top = 0), (st.pinned = false)) },
@@ -330,7 +328,6 @@ const MENU: ListPage = {
 }
 
 async function openList(page: ListPage) {
-  tapHoldExit.reset()
   st.list = page
   await bridge.rebuildPageContainer(
     new RebuildPageContainer({
@@ -360,12 +357,17 @@ async function openList(page: ListPage) {
 }
 
 async function closeList(pick?: number) {
-  tapHoldExit.reset()
-  const page = st.list
+  const selected = pick === undefined ? undefined : st.list?.items[pick]
+  // Exit directly from the list instead of spending a BLE rebuild on a page
+  // we are about to close. Keep the list available if the SDK rejects exit.
+  if (selected === EXIT_MENU_ITEM) {
+    selected.run()
+    return
+  }
   st.list = null
   await bridge.rebuildPageContainer(new RebuildPageContainer(mainPage()))
   shown.status = shown.body = shown.hint = ''
-  if (pick !== undefined) page?.items[pick]?.run()
+  selected?.run()
   render()
 }
 
@@ -675,7 +677,6 @@ function scroll(dir: 1 | -1) {
 async function closeHudImmediately() {
   if (closingHud) return
   closingHud = true
-  tapHoldExit.reset()
   try {
     const closed = await bridge.shutDownPageContainer(0)
     if (closed) return
@@ -683,7 +684,8 @@ async function closeHudImmediately() {
     // If the SDK refuses to close, leave the plugin usable.
   }
   closingHud = false
-  flash('Could not close HUD · Use menu Exit', 3000)
+  await closeList()
+  flash('Could not close HUD · Try again', 3000)
 }
 
 bridge.onEvenHubEvent(event => {
@@ -706,37 +708,22 @@ bridge.onEvenHubEvent(event => {
   const talking = st.phase === 'listening' || st.phase === 'starting'
   switch (type) {
     case OsEventTypeList.DOUBLE_CLICK_EVENT:
-      tapHoldExit.reset()
       return void (talking ? stopTalk(false) : openList(MENU))
     case OsEventTypeList.CLICK_EVENT:
-      // Preserve the existing fallback for a lost release while recording.
-      if (talking) {
-        tapHoldExit.reset()
-        if (st.phase === 'listening') void stopTalk(true)
-      } else {
-        tapHoldExit.tap(performance.now())
-      }
+      // Only ends a talk whose release never arrived.
+      if (st.phase === 'listening') void stopTalk(true)
       return
-    case OsEventTypeList.LONG_PRESS_EVENT: {
-      const exit = tapHoldExit.consumeHold(performance.now())
-      // Recognize exit before the normal hold can activate the microphone.
-      if (exit && !talking) return void closeHudImmediately()
+    case OsEventTypeList.LONG_PRESS_EVENT:
       if (st.phase === 'waiting' || st.phase === 'replying') flash('Wait for reply · Stuck? Menu > Refresh', 4000)
       else if (!talking) void startTalk()
       return
-    }
     case OsEventTypeList.LONG_PRESS_RELEASE_EVENT:
-      tapHoldExit.reset()
       if (talking) void stopTalk(true)
       return
     case OsEventTypeList.SCROLL_BOTTOM_EVENT:
-      tapHoldExit.reset()
       return scroll(1)
     case OsEventTypeList.SCROLL_TOP_EVENT:
-      tapHoldExit.reset()
       return scroll(-1)
-    default:
-      tapHoldExit.reset()
   }
 })
 

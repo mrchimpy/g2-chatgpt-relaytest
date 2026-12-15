@@ -2,7 +2,7 @@
 
 This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID and loopback protocol are unchanged.
 
-Versions: Even Hub plugin 0.5.3; Android companion 0.5.2 (versionCode 19).
+Versions: Even Hub plugin 0.5.4; Android companion 0.5.2 (versionCode 19).
 
 ## GitHub Actions
 
@@ -12,7 +12,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.3 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.4 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
 
 ## Local build
 
@@ -27,11 +27,11 @@ The APK is at android/app/build/outputs/apk/debug/app-debug.apk. On Windows use 
 
 For the Even plugin, set your own package ID in plugin/app.json before packaging. Then run npm ci and npm run pack inside plugin/. The manifest must match the existing beta. The original MIT license and upstream attribution remain intact.
 
-## Tap-then-hold to close the HUD (0.5.3)
+## Quick exit from the relay menu (0.5.4)
 
-From the main conversation view, tap once and immediately hold. If the SDK reports a long-press event within 750 ms of the tap event, the plugin requests immediate shutdown (mode 0). This is a private-beta convenience; the existing confirmed menu Exit is unchanged. The shortcut also works during a reply, without cancelling the request on the companion. It does not arm while recording or in a list menu. A normal hold, double tap, swipe, and release retain their previous meanings. The companion APK is unchanged. Actual gesture-event timing and immediate close support must be verified on the G2 hardware; if they do not work, use the menu Exit or adjust the gesture window after testing.
+Double-tap to open the relay menu, then single-tap the first item, Exit. The plugin requests immediate shutdown (mode 0), without a confirmation dialog or rebuilding the conversation page. The Android companion and any already submitted ChatGPT response remain running. If the SDK rejects the exit request, the conversation view reopens with an error hint. The experimental 0.5.3 tap-then-hold recognizer is removed; the native Even contextual menu is left to the firmware. The normal hold-to-talk and other gestures are unchanged. Verify the default list selection and immediate exit on actual G2 hardware.
 
-`npm test` in `plugin/` runs the timing recognizer regression tests. CI runs these before type-checking and bundling.
+`npm test` in `plugin/` checks the menu and gesture source wiring; CI then type-checks and bundles the plugin.
 
 ## Validation
 
