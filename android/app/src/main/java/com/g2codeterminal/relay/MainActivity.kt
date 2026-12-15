@@ -39,14 +39,14 @@ class MainActivity : Activity() {
             textSize = 13f
             setPadding(24, 0, 8, 0)
         }
-        battery = button("后台运行") { askBatteryExemption() }
+        battery = button("Background") { askBatteryExemption() }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(statusText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(battery)
-            addView(button("重载") { Relay.session?.reload() })
-            addView(button("退出") {
+            addView(button("Reload") { Relay.session?.reload() })
+            addView(button("Exit") {
                 stopService(Intent(this@MainActivity, RelayService::class.java))
                 finishAndRemoveTask()
             })

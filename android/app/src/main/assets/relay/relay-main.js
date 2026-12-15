@@ -331,7 +331,7 @@
   const SIDEBAR = [/^Open sidebar$/i, /^显示侧边栏$/, /^打开边栏$/]
   const CLOSE_SIDEBAR = [/^Close sidebar$/i, /^关闭边栏$/, /^关闭侧边栏$/, /^隐藏侧边栏$/]
   const CHAT_LIST = 20
-  const IMAGE_REPLY = '[图片]'
+  const IMAGE_REPLY = '[Image]'
   const TURN = '[data-content-search-turn-key], [data-turn-key], [data-testid^="conversation-turn"], article'
   const userText = el => {
     const t = (el.querySelector('.whitespace-pre-wrap') ?? el).innerText.trim()

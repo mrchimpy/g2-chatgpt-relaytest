@@ -15,7 +15,7 @@ import android.os.PowerManager
 /**
  * Keeps the relay alive while the activity is not visible: runs the broker,
  * holds the browser session open, and keeps the CPU and Wi-Fi awake with the
- * screen off. Started by MainActivity, stopped by its 退出 button.
+ * screen off. Started by MainActivity, stopped by its Exit button.
  */
 class RelayService : Service() {
     private lateinit var broker: Broker
@@ -83,4 +83,4 @@ class RelayService : Service() {
     }
 }
 
-fun statusLine(s: Relay.Status) = "眼镜 ${if (s.glasses) "✓" else "✗"}  页面 ${if (s.page) "✓" else "✗"}  ${s.phase}"
+fun statusLine(s: Relay.Status) = "Glasses ${if (s.glasses) "✓" else "✗"}  Page ${if (s.page) "✓" else "✗"}  ${s.phase}"

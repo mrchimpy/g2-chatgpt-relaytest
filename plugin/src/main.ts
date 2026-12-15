@@ -8,7 +8,7 @@
 // reply took that reply for its own. Every start carries the conversation the
 // glasses show, and the page refuses it if another one is open (then sends
 // its own), so a turn never lands in a conversation the glasses don't show.
-// 刷新 in the menu asks the page to drop a stuck turn and resend the
+// Refresh in the menu asks the page to drop a stuck turn and resend the
 // conversation; if it doesn't answer, the app reloads chatgpt.com.
 // A tap does nothing (it started a talk too easily), except end a talk whose
 // release got lost.
@@ -193,7 +193,7 @@ function transcript(): { lines: string[]; starts: number[] } {
     starts.push(lines.length)
     if (t.user) lines.push(...wrap(`› ${t.user}`))
     else if (t === st.live && st.phase !== 'replying' && st.phase !== 'done') lines.push('› …')
-    if (t.reply) lines.push(...wrap(t.reply).filter((l, j) => j > 0 || l !== ''))
+    if (t.reply) lines.push(...wrap(t.reply === '[图片]' ? '[Image]' : t.reply).filter((l, j) => j > 0 || l !== ''))
   })
   if (st.phase === 'error' && st.detail) lines.push('', ...wrap(`× ${st.detail}`))
   return { lines, starts }
@@ -226,31 +226,31 @@ function statusLine(lines: number): string {
   const at = st.top >= last ? total : Math.min(total - 1, Math.ceil(st.top / step) + 1)
   const pos = lines > BODY_LINES || last > 0 ? `  ${st.top < last ? '↓' : ''}${at}/${total}` : ''
   if (st.list) return st.list.title
-  if (st.ws !== 'open') return `○ 未连接 G2 Relay · ${st.ws}`
-  if (!st.page) return '○ chatgpt.com 页面未就绪'
+  if (st.ws !== 'open') return `○ G2 Relay offline · ${st.ws}`
+  if (!st.page) return '○ ChatGPT page not ready'
   const turn = st.turns.length + (st.live ? 1 : 0)
   const now = performance.now()
   switch (st.phase) {
     case 'idle':
     case 'done': {
-      const tag = st.cached ? '（缓存）' : ''
+      const tag = st.cached ? ' (cached)' : ''
       if (st.phase === 'done' && st.live === null && st.doneAt) {
         const last = st.turns[st.turns.length - 1]
-        return `■ 第 ${turn} 轮完成 · ${last?.reply.length ?? 0} 字 · ${secs(st.doneAt - st.stoppedAt)}s${tag}${pos}`
+        return `■ #${turn} done · ${last?.reply.length ?? 0} ch · ${secs(st.doneAt - st.stoppedAt)}s${tag}${pos}`
       }
       const title = st.title && st.title !== 'ChatGPT' ? `${clip(st.title, 20)} · ` : ''
-      return `● ${turn ? `${title}第 ${turn} 轮` : '新对话'}${tag}${pos}`
+      return `● ${turn ? `${title}Turn ${turn}` : 'New chat'}${tag}${pos}`
     }
     case 'starting':
-      return '◎ 准备听写…'
+      return '◎ Preparing dictation…'
     case 'listening':
-      return `● 听写中 ${secs(now - st.talkStartedAt)}s`
+      return `● Listening ${secs(now - st.talkStartedAt)}s`
     case 'waiting':
-      return `… ${st.detail || '处理中'} ${secs(now - st.stoppedAt)}s`
+      return `… ${st.detail || 'Processing'} ${secs(now - st.stoppedAt)}s`
     case 'replying':
-      return `▶ 输出中 ${secs(now - st.stoppedAt)}s · ${st.live?.reply.length ?? 0} 字${pos}`
+      return `▶ Replying ${secs(now - st.stoppedAt)}s · ${st.live?.reply.length ?? 0} ch${pos}`
     case 'error':
-      return `× 出错 · 按住重说${pos}`
+      return `× Error · Hold to retry${pos}`
   }
 }
 
@@ -264,17 +264,17 @@ function flash(text: string, ms = 2500) {
 }
 
 function hintLine(): string {
-  if (st.list) return '滑动选择 · 单击执行 · 双击返回'
+  if (st.list) return 'Swipe: select · Tap: open · 2 taps: back'
   if (st.notice) return st.notice
   switch (st.phase) {
     case 'starting':
     case 'listening':
-      return '松开发送 · 双击取消'
+      return 'Release: send · 2 taps: cancel'
     case 'waiting':
     case 'replying':
-      return '滑动翻看 · 双击菜单'
+      return 'Swipe: scroll · 2 taps: menu'
     default:
-      return '按住说话 · 滑动翻看 · 双击菜单'
+      return 'Hold: talk · Swipe: scroll · 2 taps: menu'
   }
 }
 
@@ -310,17 +310,17 @@ function render() {
 // --- menu and chat list ------------------------------------------------------
 // The firmware's own contextual menu doesn't open on the G2 (experiment 6), so
 // the menu is a page of its own with a system list. The list moves its
-// selection without telling us, so it can't wrap around: 退出 sits near the top.
+// selection without telling us, so it can't wrap around: Exit sits near the top.
 const MENU: ListPage = {
-  title: '菜单',
+  title: 'Menu',
   items: [
-    { name: '新对话', run: () => newChat() },
-    { name: '历史对话', run: () => listChats() },
-    { name: '退出', run: () => void bridge.shutDownPageContainer(1) },
-    { name: '刷新', run: () => refresh() },
-    { name: '跳到最新一轮', run: () => showLatestTurn() },
-    { name: '回到开头', run: () => void ((st.top = 0), (st.pinned = false)) },
-    { name: '返回', run: () => {} },
+    { name: 'New chat', run: () => newChat() },
+    { name: 'Chat history', run: () => listChats() },
+    { name: 'Exit', run: () => void bridge.shutDownPageContainer(1) },
+    { name: 'Refresh', run: () => refresh() },
+    { name: 'Jump to latest turn', run: () => showLatestTurn() },
+    { name: 'Go to beginning', run: () => void ((st.top = 0), (st.pinned = false)) },
+    { name: 'Back', run: () => {} },
   ],
 }
 
@@ -368,27 +368,27 @@ async function closeList(pick?: number) {
 const CHATS_PER_PAGE = 8
 const CHAT_TITLE_UNITS = 24
 function listChats() {
-  if (st.ws !== 'open' || !st.page) return flash('手机上的 chatgpt.com 没连上')
+  if (st.ws !== 'open' || !st.page) return flash('ChatGPT page is disconnected')
   st.chats = null
   send({ t: 'list-chats' })
-  flash('正在读取对话列表…', 6000)
+  flash('Loading chats…', 6000)
 }
 
 function chatsPage(n: number): ListPage {
   const chats = st.chats ?? []
   const pages = Math.max(1, Math.ceil(chats.length / CHATS_PER_PAGE))
   const items = chats.slice(n * CHATS_PER_PAGE, (n + 1) * CHATS_PER_PAGE).map(c => ({
-    name: `${c.current ? '● ' : ''}${clip(c.title || '（无标题）', CHAT_TITLE_UNITS)}`,
+    name: `${c.current ? '● ' : ''}${clip(c.title || '(Untitled)', CHAT_TITLE_UNITS)}`,
     run: () => openChat(c),
   }))
-  if (pages > 1) items.push({ name: n + 1 < pages ? '更多…' : '回到第一页', run: () => void openList(chatsPage((n + 1) % pages)) })
-  items.push({ name: '返回', run: () => {} })
-  return { title: `历史对话 ${n + 1}/${pages} · 共 ${chats.length} 个`, items }
+  if (pages > 1) items.push({ name: n + 1 < pages ? 'More…' : 'First page', run: () => void openList(chatsPage((n + 1) % pages)) })
+  items.push({ name: 'Back', run: () => {} })
+  return { title: `Chat history ${n + 1}/${pages} · ${chats.length} chats`, items }
 }
 
 function openChat(c: Chat) {
   if (c.current) return showLatestTurn()
-  if (busy()) return flash('说完或等回复结束后再切换')
+  if (busy()) return flash('Finish current turn before switching')
   // Show nothing of the old conversation meanwhile; its history follows.
   st.turns = []
   st.live = null
@@ -397,7 +397,7 @@ function openChat(c: Chat) {
   st.cached = false
   st.top = 0
   send({ t: 'open-chat', id: c.id })
-  flash(`正在打开：${clip(c.title, 30)}`, 8000)
+  flash(`Opening: ${clip(c.title, 30)}`, 8000)
 }
 
 // Asks the page to drop whatever turn is stuck and resend the conversation;
@@ -405,7 +405,7 @@ function openChat(c: Chat) {
 const REFRESH_MS = 10_000
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
 function refresh() {
-  if (st.ws !== 'open') return flash('手机上的 G2 Relay 没连上')
+  if (st.ws !== 'open') return flash('G2 Relay is disconnected')
   if (st.phase === 'listening' || st.phase === 'starting') void stopTalk(false)
   st.live = null
   st.phase = 'idle'
@@ -413,13 +413,13 @@ function refresh() {
   if (refreshTimer) clearTimeout(refreshTimer)
   if (!st.page) return reloadPage()
   send({ t: 'refresh' })
-  flash('正在刷新…', REFRESH_MS)
+  flash('Refreshing…', REFRESH_MS)
   refreshTimer = setTimeout(reloadPage, REFRESH_MS)
 }
 function reloadPage() {
   refreshTimer = null
   send({ t: 'reload' })
-  flash('页面没响应，正在重新加载网页…', 20_000)
+  flash('Page unresponsive; reloading…', 20_000)
 }
 
 // --- local cache -------------------------------------------------------------
@@ -460,7 +460,7 @@ function connect() {
     render()
   }
   ws.onclose = ev => {
-    st.ws = `${backoff / 1000}s 后重连`
+    st.ws = `retry in ${backoff / 1000}s`
     console.debug(`[relay] broker closed ${ev.code}`)
     st.page = false
     if (st.phase === 'listening' || st.phase === 'starting') void stopTalk(false)
@@ -474,24 +474,24 @@ function connect() {
   }
 }
 
-// The page reports errors in English; the common ones get a Chinese line.
+// The page reports errors in English; the common ones get a concise English line.
 const ERRORS: [RegExp, string][] = [
-  [/^audio not armed/, '页面音频没激活：在手机上点一下 chatgpt.com 页面'],
-  [/^dictation button not found/, '找不到听写按钮（ChatGPT 页面可能没登录或改版）'],
-  [/^page did not open the mic/, 'ChatGPT 页面没有打开麦克风'],
-  [/^dictation done button not found/, '找不到结束听写按钮'],
-  [/^transcript empty/, '听写结果为空，可能没录到声音'],
-  [/^no transcribe response/, 'ChatGPT 没有返回听写结果'],
-  [/^send button not found/, '找不到发送按钮'],
-  [/^new chat button not found/, '找不到新对话按钮'],
-  [/^new chat did not open/, '新对话没有打开'],
-  [/^chat not found in the sidebar/, '侧边栏里找不到这个对话'],
-  [/^chat did not open/, '对话没有打开'],
-  [/^page shows another chat/, '手机上打开的是另一个对话，已同步过来，请再说一次'],
-  [/^reply still in progress/, 'ChatGPT 还在回复，等它说完再说话'],
-  [/^no reply started/, 'ChatGPT 一分钟没有回复；可以双击菜单 → 刷新'],
-  [/^reply timed out/, '回复超时；可以双击菜单 → 刷新'],
-  [/^composer not empty/, '输入框里的旧文字删不掉，这一轮没有发出；请在手机上手动清空'],
+  [/^audio not armed/, 'Audio not ready. Tap the ChatGPT page on your phone once.'],
+  [/^dictation button not found/, 'Dictation button not found. Check login or page changes.'],
+  [/^page did not open the mic/, 'ChatGPT did not open the microphone.'],
+  [/^dictation done button not found/, 'Cannot find the end-dictation button.'],
+  [/^transcript empty/, 'Empty transcript. No audio may have been recorded.'],
+  [/^no transcribe response/, 'ChatGPT returned no transcription.'],
+  [/^send button not found/, 'Cannot find the Send button.'],
+  [/^new chat button not found/, 'Cannot find the New chat button.'],
+  [/^new chat did not open/, 'New chat did not open.'],
+  [/^chat not found in the sidebar/, 'Chat not found in the sidebar.'],
+  [/^chat did not open/, 'Chat did not open.'],
+  [/^page shows another chat/, 'Phone showed another chat. Resynced; please repeat.'],
+  [/^reply still in progress/, 'ChatGPT is still replying. Wait for it to finish.'],
+  [/^no reply started/, 'No reply in 60 seconds. Open Menu > Refresh.'],
+  [/^reply timed out/, 'Reply timed out. Open Menu > Refresh.'],
+  [/^composer not empty/, 'Old draft could not be cleared; not sent. Clear it on your phone.'],
 ]
 const errorText = (e: string) => ERRORS.find(([re]) => re.test(e))?.[1] ?? e
 
@@ -519,20 +519,20 @@ function onMessage(msg: any) {
       if (st.phase === 'error') st.phase = 'idle'
       showLatestTurn()
       void saveCache()
-      if (msg.why === 'resync') flash('已同步到手机上打开的对话，请再说一次', 5000)
-      else if (msg.why === 'refresh') flash('已刷新', 2000)
+      if (msg.why === 'resync') flash('Chat resynced to phone. Please repeat.', 5000)
+      else if (msg.why === 'refresh') flash('Refreshed', 2000)
       break
     case 'chats':
       st.chats = msg.chats as Chat[]
       st.notice = ''
-      if (!st.chats.length) flash('侧边栏里没有对话')
+      if (!st.chats.length) flash('No chats in sidebar')
       else if (!st.list && !busy()) void openList(chatsPage(0))
       break
     case 'status':
       if (msg.s === 'error') {
         st.notice = ''
         st.phase = 'error'
-        st.detail = errorText(String(msg.error ?? '未知错误'))
+        st.detail = errorText(String(msg.error ?? 'Unknown error'))
         if (talkTimer) clearInterval(talkTimer)
         talkTimer = null
         void bridge.audioControl(false)
@@ -540,7 +540,7 @@ function onMessage(msg: any) {
       } else if (msg.s === 'listening' && st.phase === 'starting') {
         st.phase = 'listening'
       } else if (st.phase === 'waiting') {
-        st.detail = { finishing: '结束听写', transcribing: '转写中', sent: '等待回复' }[msg.s as string] ?? msg.s
+        st.detail = { finishing: 'Finishing dictation', transcribing: 'Transcribing', sent: 'Waiting for reply' }[msg.s as string] ?? msg.s
       }
       break
     case 'transcript':
@@ -574,7 +574,7 @@ function pageLost() {
   void bridge.audioControl(false)
   st.live = null
   st.phase = 'error'
-  st.detail = '手机上的 chatgpt.com 页面断开了，这一轮没有发出或没收到回复'
+  st.detail = 'ChatGPT page disconnected. Message or reply may not have been delivered.'
 }
 
 function newChat() {
@@ -612,7 +612,7 @@ async function startTalk() {
   if (st.phase !== 'starting' && st.phase !== 'listening') return void bridge.audioControl(false)
   if (!ok) {
     st.phase = 'error'
-    st.detail = '眼镜麦克风没有启动'
+    st.detail = 'Glasses microphone did not start.'
     st.live = null
     send({ t: 'cancel' })
     return render()
@@ -635,12 +635,12 @@ async function stopTalk(sendIt: boolean) {
   // with an empty transcript: drop it instead.
   if (sendIt && st.stoppedAt - st.talkStartedAt < MIN_TALK_MS) {
     sendIt = false
-    flash('太短，已取消 · 按住说话')
+    flash('Too short; cancelled · Hold to talk')
   }
   if (sendIt) {
     send({ t: 'stop', frames: st.frames, talkMs: Math.round(st.stoppedAt - st.talkStartedAt) })
     st.phase = 'waiting'
-    st.detail = '结束听写'
+    st.detail = 'Finishing dictation'
     // Ticks the waiting/replying clock on the status line only.
     const tick = setInterval(() => (st.phase === 'waiting' || st.phase === 'replying' ? render() : clearInterval(tick)), 500)
   } else {
@@ -688,7 +688,7 @@ bridge.onEvenHubEvent(event => {
       if (st.phase === 'listening') void stopTalk(true)
       return
     case OsEventTypeList.LONG_PRESS_EVENT:
-      if (st.phase === 'waiting' || st.phase === 'replying') flash('等回复结束再说话 · 卡住了就双击菜单 → 刷新', 4000)
+      if (st.phase === 'waiting' || st.phase === 'replying') flash('Wait for reply · Stuck? Menu > Refresh', 4000)
       else if (!talking) void startTalk()
       return
     case OsEventTypeList.LONG_PRESS_RELEASE_EVENT:
