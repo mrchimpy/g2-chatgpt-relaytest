@@ -2,7 +2,7 @@
 
 This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID and loopback protocol are unchanged.
 
-Versions: Even Hub plugin 0.5.5; Android companion 0.5.3 (versionCode 20).
+Versions: Even Hub plugin 0.5.6; Android companion 0.5.3 (versionCode 20).
 
 ## GitHub Actions
 
@@ -12,7 +12,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.5 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.6 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
 
 ## Local build
 
@@ -52,6 +52,14 @@ An automatic recording ignores the press/release that can arrive from the custom
 The automatic recording cancels after 60 seconds if it has not been submitted. Normal held recordings retain their existing 60-second submission limit. Silence detection is not included. To browse history instead of dictating, double-tap to cancel, then double-tap again for the menu.
 
 This update requires only the 0.5.5 EHPK; keep Android companion 0.5.3. Tests execute the plugin with a fake Even bridge and WebSocket to verify readiness, one-time launch behavior, gestures, and reconnection. Validate launch from the customized hold shortcut, tap submission, double-tap cancellation, and reopening after Exit on actual G2 hardware.
+
+## Fresh conversation on launch (plugin 0.5.6)
+
+Each new plugin instance waits for live history before starting its initial recording. If the browser is already on a blank new-chat page, it starts directly; otherwise the plugin sends the existing new-chat command and waits for a history response specifically acknowledging an empty new chat. Unrelated history responses cannot start recording while navigation is pending. On error, cancellation, lost connection, or a 20-second navigation timeout, it does not automatically fall back to recording in the previous conversation. An already requested browser navigation may still complete after cancellation.
+
+Hold-to-talk follow-ups stay in the current chat. Chat history can be used to intentionally resume older chats. Exit still leaves the Android service and ChatGPT account signed in. Reopen after Exit to start another fresh conversation. Silence detection and Android companion changes are not included.
+
+Install the 0.5.6 EHPK with Android companion 0.5.3. Tests exercise the exit/relaunch flow, fresh versus existing conversations, acknowledgement gating, errors, timeout, cancel, and follow-up recording; verify the actual new-chat navigation on G2/GeckoView.
 
 ## Validation
 

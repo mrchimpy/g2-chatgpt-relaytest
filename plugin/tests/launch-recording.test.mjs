@@ -23,6 +23,7 @@ const GESTURE = {
   release: 10,
 }
 const HISTORY = { t: 'history', why: 'asked', chat: 'live-chat', title: 'Live chat', turns: [] }
+const FRESH_HISTORY = { t: 'history', why: 'new-chat', chat: null, title: 'ChatGPT', turns: [] }
 
 async function fixture(t, { cache = null, startupResult = 0, microphoneResult = true } = {}) {
   let now = 1000
@@ -176,7 +177,9 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
   const ready = async ({ listening = true, history = HISTORY } = {}) => {
     await open()
     await receive({ t: 'peer', page: true, glasses: true })
+    const previousNewChats = messages.filter(message => message.t === 'new-chat').length
     await receive(history)
+    if (messages.filter(message => message.t === 'new-chat').length > previousNewChats) await receive(FRESH_HISTORY)
     if (listening) await receive({ t: 'status', s: 'listening' })
   }
   return {
@@ -210,7 +213,17 @@ test('launch waits for the live conversation instead of recording against cached
   assert.equal(f.sent('get-history').length, 1)
 
   await f.receive(HISTORY)
-  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: 'live-chat' }])
+  assert.deepEqual(f.sent('new-chat'), [{ t: 'new-chat' }])
+  assert.equal(f.sent('start').length, 0)
+  assert.equal(f.microphones.length, 0)
+  // Duplicate synchronization and unacknowledged blank histories must not
+  // start recording while navigation is still settling.
+  await f.receive(HISTORY)
+  await f.receive({ ...FRESH_HISTORY, why: 'asked' })
+  assert.equal(f.sent('new-chat').length, 1)
+  assert.equal(f.sent('start').length, 0)
+  await f.receive(FRESH_HISTORY)
+  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: null }])
   assert.deepEqual(f.microphones, [{ enabled: true, source: 0 }])
   assert.ok(f.events.indexOf('startup-page') < f.events.indexOf('microphone-on'))
   await f.advance(250)
@@ -247,6 +260,10 @@ test('launch hold and release cannot steal or terminate the initial recording', 
   assert.equal(f.sent('stop').length, 0)
 
   await f.receive(HISTORY)
+  await f.gesture(GESTURE.hold)
+  await f.gesture(GESTURE.release)
+  assert.equal(f.sent('start').length, 0)
+  await f.receive(FRESH_HISTORY)
   await f.gesture(GESTURE.hold)
   await f.gesture(GESTURE.release)
   await f.receive({ t: 'status', s: 'listening' })
@@ -304,14 +321,15 @@ for (const finish of ['cancel', 'reply']) {
       await f.receive({ t: 'transcript', text: 'Fixture question' })
       await f.receive({ t: 'reply', n: 1, text: 'Fixture answer', done: true, chat: 'live-chat' })
     }
-    await f.receive(HISTORY)
+    await f.receive(finish === 'cancel' ? FRESH_HISTORY : HISTORY)
     const earlierStops = f.sent('stop').length
     await f.gesture(GESTURE.hold)
     await f.receive({ t: 'status', s: 'listening' })
     await f.advance(1000)
     assert.equal(f.display.get('hint'), 'Release: send · 2 taps: cancel')
     await f.gesture(GESTURE.release)
-    assert.equal(f.sent('start').length, 2)
+    assert.deepEqual(f.sent('start'), [{ t: 'start', chat: null }, { t: 'start', chat: finish === 'cancel' ? null : 'live-chat' }])
+    assert.equal(f.sent('new-chat').length, 1, 'follow-up must not navigate')
     assert.equal(f.sent('stop').length, earlierStops + 1)
     assert.equal(f.microphones.filter(call => call.enabled).length, 2)
   })
@@ -443,5 +461,62 @@ for (const interruption of ['browser error', 'page disconnect', 'socket disconne
     await f.gesture(GESTURE.hold)
     assert.deepEqual(f.sent('start').at(-1), { t: 'start', chat: 'resynced-chat' })
     assert.equal(f.sent('start').length, 2)
+  })
+}
+
+test('reopening the HUD after a submitted turn requests a fresh conversation, not the prior thread', async t => {
+  const first = await fixture(t)
+  await first.ready({ history: { ...FRESH_HISTORY, why: 'asked' } })
+  assert.equal(first.sent('new-chat').length, 0)
+  await first.advance(1000)
+  await first.gesture(GESTURE.tap)
+  await first.receive({ t: 'transcript', text: 'First launch' })
+  await first.receive({ t: 'reply', text: 'First response', done: true, chat: 'prior-thread' })
+  await first.gesture(GESTURE.double)
+  await first.select(0)
+  assert.deepEqual(first.shutdowns, [0])
+
+  const reopened = await fixture(t, { cache: { chat: 'prior-thread', title: 'Previous thread', turns: [{ user: 'First launch', reply: 'First response', done: true }] } })
+  await reopened.open()
+  await reopened.receive({ t: 'peer', page: true, glasses: true })
+  await reopened.receive({ ...HISTORY, chat: 'prior-thread', turns: [{ user: 'First launch', reply: 'First response', done: true }] })
+  assert.equal(reopened.sent('new-chat').length, 1)
+  assert.equal(reopened.sent('start').length, 0)
+  await reopened.receive(FRESH_HISTORY)
+  assert.deepEqual(reopened.sent('start'), [{ t: 'start', chat: null }])
+  await reopened.receive(FRESH_HISTORY)
+  assert.equal(reopened.sent('start').length, 1)
+})
+
+test('a blank live new-chat page starts recording without an unnecessary sidebar navigation', async t => {
+  const f = await fixture(t)
+  await f.ready({ history: { ...FRESH_HISTORY, why: 'asked' } })
+  assert.equal(f.sent('new-chat').length, 0)
+  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: null }])
+})
+
+for (const failure of ['timeout', 'browser error', 'invalid acknowledgement', 'cancel', 'disconnect']) {
+  test(`new-chat ${failure} never automatically falls back to the previous thread`, async t => {
+    const f = await fixture(t)
+    await f.open()
+    await f.receive({ t: 'peer', page: true, glasses: true })
+    await f.receive(HISTORY)
+    assert.equal(f.sent('new-chat').length, 1)
+    if (failure === 'timeout') await f.advance(20_100)
+    else if (failure === 'browser error') await f.receive({ t: 'status', s: 'error', error: 'new chat button not found' })
+    else if (failure === 'invalid acknowledgement') await f.receive({ ...HISTORY, why: 'new-chat' })
+    else if (failure === 'cancel') await f.gesture(GESTURE.double)
+    else {
+      await f.disconnect()
+      await f.advance(1000)
+      await f.open()
+      await f.receive({ t: 'peer', page: true, glasses: true })
+    }
+    await f.receive(HISTORY)
+    await f.receive(FRESH_HISTORY)
+    await f.advance(250)
+    assert.equal(f.sent('new-chat').length, 1)
+    assert.equal(f.sent('start').length, 0)
+    assert.equal(f.microphones.filter(call => call.enabled).length, 0)
   })
 }

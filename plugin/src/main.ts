@@ -1,7 +1,7 @@
 // ChatGPT Relay, glasses side (Even Hub plugin): talk to chatgpt.com through
 // the G2 Relay Android app on the same phone, read the whole conversation.
 //
-//   open          one automatic recording after the live chat synchronizes
+//   open          fresh conversation, then one automatic recording
 //   tap           submit the automatic recording
 //   hold          subsequent turns: talk while pressed, release to submit
 //   swipe up/down scroll the conversation by a screen
@@ -131,18 +131,41 @@ let closingHud = false
 // updates, or the native contextual menu's foreground events.
 let launchPending = startupReady && !params.get('calib')
 let liveHistoryReceived = false
+let launchAwaitingNewChat = false
+const LAUNCH_NEW_CHAT_TIMEOUT_MS = 20_000
+let launchNewChatTimer: ReturnType<typeof setTimeout> | null = null
 let recordingOrigin: 'launch' | 'hold' | null = null
+
+function clearLaunchNewChatWait() {
+  launchAwaitingNewChat = false
+  if (launchNewChatTimer !== null) clearTimeout(launchNewChatTimer)
+  launchNewChatTimer = null
+}
 
 function cancelLaunchStart() {
   launchPending = false
+  clearLaunchNewChatWait()
 }
 
 function maybeStartLaunchRecording() {
   if (!launchPending || !startupReady || closingHud || st.list || st.phase !== 'idle') return
   if (st.ws !== 'open' || ws?.readyState !== WebSocket.OPEN || !st.page || !liveHistoryReceived || st.chat === undefined) return
-  // Consume before the async microphone request: a second history/peer event
-  // must not start another turn. Cached history never satisfies this gate.
-  launchPending = false
+  // The browser persists across HUD closes. Never auto-record in an existing
+  // conversation. Wait for a specifically acknowledged, empty new chat.
+  if (launchAwaitingNewChat) return
+  if (st.chat !== null || st.turns.length !== 0) {
+    launchAwaitingNewChat = true
+    launchNewChatTimer = setTimeout(() => {
+      cancelLaunchStart()
+      flash('New chat not confirmed · Menu > New chat', 6000)
+    }, LAUNCH_NEW_CHAT_TIMEOUT_MS)
+    send({ t: 'new-chat' })
+    render()
+    return
+  }
+  // A genuinely blank live page needs no navigation. Consume the opportunity
+  // before the async microphone request to prevent duplicate recordings.
+  cancelLaunchStart()
   void startTalk('launch')
 }
 
@@ -290,6 +313,7 @@ function flash(text: string, ms = 2500) {
 function hintLine(): string {
   if (st.list) return 'Swipe: select · Tap: open · 2 taps: back'
   if (st.notice) return st.notice
+  if (launchAwaitingNewChat) return 'Opening new chat · 2 taps: cancel'
   if (launchPending) return 'Starting voice · 2 taps: cancel'
   switch (st.phase) {
     case 'starting':
@@ -558,7 +582,14 @@ function onMessage(msg: any) {
       st.title = msg.title ?? ''
       st.chat = msg.chat ?? null
       st.cached = false
-      liveHistoryReceived = true
+      liveHistoryReceived = msg.chat === null || typeof msg.chat === 'string'
+      if (launchAwaitingNewChat && msg.why === 'new-chat') {
+        if (msg.chat === null && st.turns.length === 0) clearLaunchNewChatWait()
+        else {
+          cancelLaunchStart()
+          flash('New chat not confirmed · Menu > New chat', 6000)
+        }
+      }
       if (st.phase === 'error') st.phase = 'idle'
       showLatestTurn()
       void saveCache()

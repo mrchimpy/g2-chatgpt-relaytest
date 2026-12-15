@@ -4,7 +4,7 @@
 
 *Talk to ChatGPT from Even Realities G2 glasses: speak into the glasses, read the reply on the lenses. It drives the chatgpt.com web page you are logged into on your own Android phone (ChatGPT's own dictation, your own account), so no API key is needed. Personal project, Android only; the docs are in Chinese.*
 
-**English fork update:** Plugin 0.5.5 starts one recording automatically after connecting and synchronizing the current chat. Tap to submit or double-tap to cancel; later turns use hold/release. Use it with Android companion 0.5.3. See [English build and installation instructions](docs/ENGLISH_BUILD.md).
+**English fork update:** Plugin 0.5.6 opens a fresh conversation on launch (or reuses an already blank page), then starts one automatic recording. Tap to submit or double-tap to cancel; later turns use hold/release in the current conversation. Use it with Android companion 0.5.3. See [English build and installation instructions](docs/ENGLISH_BUILD.md).
 
 > **这是一个自用项目。** 眼镜插件没有在 Even Hub 上架，作者只把它作为私有测试版装在自己的账号上。代码按原样公开，不提供支持。
 >
