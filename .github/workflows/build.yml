@@ -30,6 +30,14 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test sidebar browser interactions
+        run: |
+          npm install --prefix "$RUNNER_TEMP/g2-relay-sidebar-tests" --no-save --package-lock=false playwright@1.62.1
+          RELAY_CHROMIUM="$(command -v google-chrome || command -v chromium)"
+          NODE_PATH="$RUNNER_TEMP/g2-relay-sidebar-tests/node_modules" PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$RELAY_CHROMIUM" node --test android/tests/sidebar.test.cjs
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -57,7 +65,7 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon assembleDebug
           mkdir -p ../artifacts
-          cp app/build/outputs/apk/debug/app-debug.apk ../artifacts/g2-relay-0.5.2-en.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../artifacts/g2-relay-0.5.3-en.apk
       - uses: actions/upload-artifact@v4
         with:
           name: g2-relay-android-en

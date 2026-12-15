@@ -328,8 +328,8 @@
   // switches to another conversation (chatgpt.com is a single-page app).
   const HISTORY_TURNS = 30
   const NEW_CHAT = ['^New chat$', '^新聊天$', '^新对话$']
-  const SIDEBAR = [/^Open sidebar$/i, /^显示侧边栏$/, /^打开边栏$/]
-  const CLOSE_SIDEBAR = [/^Close sidebar$/i, /^关闭边栏$/, /^关闭侧边栏$/, /^隐藏侧边栏$/]
+  const SIDEBAR = [/^(?:Open|Show|Expand) sidebar(?:\s*\([^)]*\))?$/i, /^Open navigation(?: menu)?$/i, /^(?:打开|显示|展开)(?:侧边栏|边栏)$/]
+  const CLOSE_SIDEBAR = [/^(?:Close|Hide|Collapse) sidebar(?:\s*\([^)]*\))?$/i, /^Close navigation(?: menu)?$/i, /^(?:关闭|隐藏|收起)(?:侧边栏|边栏)$/]
   const CHAT_LIST = 20
   const IMAGE_REPLY = '[Image]'
   const TURN = '[data-content-search-turn-key], [data-turn-key], [data-testid^="conversation-turn"], article'
@@ -425,19 +425,62 @@
       ...[...document.querySelectorAll('a, button')].filter(e => res.some(re => re.test(e.getAttribute('aria-label') ?? e.textContent.trim()))),
     ].find(visible)
   }
-  // Returns find() once it gives something, opening the sidebar if needed;
-  // opened tells the caller to close it again when it did not navigate.
-  async function inSidebar(find) {
-    let el = find()
-    if (el) return { el, opened: false }
-    const toggle = sidebarButton('open-sidebar-button', SIDEBAR)
-    if (!toggle) return { el: null, opened: false }
-    press(toggle)
-    return { el: await waitFor(find, 5000), opened: true }
+  // Fixed-position mobile controls can have no offsetParent even when visible.
+  // Keep this check local to the sidebar; dictation/send detection is unchanged.
+  function sidebarVisible(el) {
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true' || !shown(el)) return false
+    if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false
+    const style = getComputedStyle(el)
+    const rect = el.getBoundingClientRect()
+    // Closed drawers can remain laid out beyond the left/right edge. Keep
+    // below-fold links, though: the history list itself is scrollable.
+    return style.visibility !== 'hidden' && style.visibility !== 'collapse' &&
+      rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.left < innerWidth
   }
-  const sidebarButton = (testid, labels) =>
-    [...document.querySelectorAll(`[data-testid="${testid}"], button`)]
-      .find(e => visible(e) && (e.dataset.testid === testid || labels.some(re => re.test(e.getAttribute('aria-label') ?? ''))))
+  function sidebarButton(testid, labels) {
+    const ids = [testid, `mobile-${testid}`, testid.replace('-sidebar-', '-sidebar-mobile-')]
+    const selector = [...ids.map(id => `[data-testid="${id}"]`), 'button', '[role="button"]'].join(', ')
+    const candidates = [...document.querySelectorAll(selector)].filter(e => {
+      if (!sidebarVisible(e)) return false
+      const rect = e.getBoundingClientRect()
+      return rect.bottom > 0 && rect.top < innerHeight
+    })
+    return candidates.find(e => ids.includes(e.dataset.testid)) ?? candidates.find(e =>
+      [e.getAttribute('aria-label'), e.getAttribute('title'), e.textContent]
+        .some(label => label && labels.some(re => re.test(label.trim()))))
+  }
+  // Wait for the control and its content separately. opened means this request
+  // expanded the sidebar, so a sidebar the user left open is never closed here.
+  async function inSidebar(find, canContinue = () => true) {
+    const state = await waitFor(() => {
+      if (!canContinue()) return { aborted: true }
+      const el = find()
+      if (el) return { el }
+      if (sidebarButton('close-sidebar-button', CLOSE_SIDEBAR)) return { wasOpen: true }
+      const toggle = sidebarButton('open-sidebar-button', SIDEBAR)
+      return toggle ? { toggle } : null
+    }, 2000)
+    if (!state) return { el: null, opened: false, error: 'Sidebar button not found. Open it on the phone.' }
+    if (state.aborted || state.el) return { ...state, opened: false }
+    if (!canContinue()) return { aborted: true, opened: false }
+    if (state.toggle) press(state.toggle)
+    let confirmed = !!state.wasOpen
+    let aborted = false
+    const el = await waitFor(() => {
+      if (!canContinue()) return (aborted = true)
+      const found = find()
+      confirmed ||= !!found || !!sidebarButton('close-sidebar-button', CLOSE_SIDEBAR) || state.toggle?.getAttribute('aria-expanded') === 'true'
+      return found
+    }, 5000)
+    return {
+      el: aborted ? null : el,
+      opened: !!state.toggle && confirmed,
+      aborted,
+      error: el ? null : confirmed
+        ? 'Sidebar opened, but no chat links loaded. Try again.'
+        : 'Sidebar did not open. Open it on the phone.',
+    }
+  }
   function closeSidebar() {
     const b = sidebarButton('close-sidebar-button', CLOSE_SIDEBAR)
     if (b) return press(b)
@@ -472,10 +515,11 @@
   }
 
   // The sidebar's conversation links, newest first, one per conversation.
-  function chatLinks() {
+  function chatLinks(onlyVisible = false) {
     const seen = new Map()
     for (const a of document.querySelectorAll('a[href*="/c/"]')) {
       if (!a.closest('nav, aside, #history')) continue
+      if (onlyVisible && !sidebarVisible(a)) continue
       const id = a.getAttribute('href').match(/\/c\/([\w-]+)/)?.[1]
       if (!id || seen.has(id)) continue
       const title = a.innerText.split('\n').map(l => l.trim()).find(Boolean) ?? a.getAttribute('aria-label') ?? ''
@@ -483,16 +527,33 @@
     }
     return [...seen.values()]
   }
+  let listingChats = false
   async function listChats() {
-    // Opening the sidebar mid-dictation could steal the composer's focus.
-    const idle = phase === 'idle' || phase === 'error'
-    const { opened } = idle ? await inSidebar(() => (chatLinks().length ? true : null)) : { opened: false }
-    if (opened) await sleep(300) // let the list fill in past the first few
-    const current = chatId()
-    const chats = chatLinks().slice(0, CHAT_LIST).map(({ id, title }) => ({ id, title, current: id === current }))
-    if (opened) closeSidebar()
-    toBridge({ t: 'chats', chats, at: at() })
-    log(`chats: ${chats.length}`)
+    if (listingChats) return
+    listingChats = true
+    let opened = false
+    const path = location.pathname
+    // A delayed history request must not steal focus from a new dictation or
+    // navigation, nor send an error that would stop an active glasses turn.
+    const idle = () => (phase === 'idle' || phase === 'error') && !navigating && location.pathname === path
+    const canOpen = idle()
+    try {
+      if (canOpen) {
+        const result = await inSidebar(() => chatLinks(true).length ? true : null, idle)
+        opened = result.opened
+        if (result.aborted || !idle()) return
+        if (!result.el) return fail(result.error)
+        if (opened) await sleep(300) // let the list fill in past the first few
+        if (!idle()) return
+      }
+      const current = chatId()
+      const chats = chatLinks(canOpen).slice(0, CHAT_LIST).map(({ id, title }) => ({ id, title, current: id === current }))
+      toBridge({ t: 'chats', chats, at: at() })
+      log(`chats: ${chats.length}`)
+    } finally {
+      listingChats = false
+      if (opened && idle()) closeSidebar()
+    }
   }
   async function openChat(id) {
     if (phase !== 'idle' && phase !== 'error') await cancel('open chat')

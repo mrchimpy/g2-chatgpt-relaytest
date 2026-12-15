@@ -2,7 +2,7 @@
 
 This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID and loopback protocol are unchanged.
 
-Versions: Even Hub plugin 0.5.4; Android companion 0.5.2 (versionCode 19).
+Versions: Even Hub plugin 0.5.4; Android companion 0.5.3 (versionCode 20).
 
 ## GitHub Actions
 
@@ -32,6 +32,16 @@ For the Even plugin, set your own package ID in plugin/app.json before packaging
 Double-tap to open the relay menu, then single-tap the first item, Exit. The plugin requests immediate shutdown (mode 0), without a confirmation dialog or rebuilding the conversation page. The Android companion and any already submitted ChatGPT response remain running. If the SDK rejects the exit request, the conversation view reopens with an error hint. The experimental 0.5.3 tap-then-hold recognizer is removed; the native Even contextual menu is left to the firmware. The normal hold-to-talk and other gestures are unchanged. Verify the default list selection and immediate exit on actual G2 hardware.
 
 `npm test` in `plugin/` checks the menu and gesture source wiring; CI then type-checks and bundles the plugin.
+
+## Android history intermediate build (0.5.3)
+
+This Android-only update fixes automatic opening of ChatGPT's sidebar for the glasses Chat history menu. It recognizes fixed-position mobile controls and explicit sidebar labels on buttons or role buttons, waits for sidebar content, and distinguishes opening/loading failures from an empty result. A sidebar opened by the request is closed afterward; a sidebar already open is left open. Requests do not open the sidebar during dictation, and delayed requests stop if dictation or navigation begins.
+
+Install `g2-relay-0.5.3-en.apk` from the `g2-relay-android-en` GitHub Actions artifact. Keep the installed Even Hub plugin 0.5.4; no EHPK upload is required for this fix. The notification, microphone flow, broker, security settings, and glasses menu are unchanged.
+
+For the device check, close ChatGPT's sidebar inside the Android relay, open Chat history on the glasses, and select a conversation. Repeat with the sidebar already open, then verify a new voice turn and New chat. If detection still fails, record the exact glasses error. Browser-fixture tests verify DOM interaction but do not substitute for this GeckoView/G2 check.
+
+Before building the APK, CI runs `android/tests/sidebar.test.cjs` against its host Chrome browser using Playwright. These are local DOM fixtures with stubbed microphone/reply hooks; they never access a ChatGPT account. Playwright is installed in the runner's temporary directory and is not an Android dependency. To run the same tests locally, make Playwright available to Node, set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` if using a system browser, and run `node --test android/tests/sidebar.test.cjs`.
 
 ## Validation
 
