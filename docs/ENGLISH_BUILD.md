@@ -2,7 +2,7 @@
 
 This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID and loopback protocol are unchanged.
 
-Versions: Even Hub plugin 0.5.6; Android companion 0.5.3 (versionCode 20).
+Versions: Even Hub plugin 0.5.7; Android companion 0.5.3 (versionCode 20).
 
 ## GitHub Actions
 
@@ -12,7 +12,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.6 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.7 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
 
 ## Local build
 
@@ -60,6 +60,14 @@ Each new plugin instance waits for live history before starting its initial reco
 Hold-to-talk follow-ups stay in the current chat. Chat history can be used to intentionally resume older chats. Exit still leaves the Android service and ChatGPT account signed in. Reopen after Exit to start another fresh conversation. Silence detection and Android companion changes are not included.
 
 Install the 0.5.6 EHPK with Android companion 0.5.3. Tests exercise the exit/relaunch flow, fresh versus existing conversations, acknowledgement gating, errors, timeout, cancel, and follow-up recording; verify the actual new-chat navigation on G2/GeckoView.
+
+## Automatic submission after silence (plugin 0.5.7)
+
+The first recording on a fresh plugin launch now submits after six consecutive seconds of quiet audio, following at least 200 ms of detected voice-like activity. The HUD displays an auto-send countdown; louder activity resets it. Single tap still submits immediately, and double tap cancels. Later hold/release turns do not use the detector. Launch recordings still cancel at the 60-second limit instead of submitting unattended.
+
+The plugin examines its existing 16 kHz signed little-endian PCM using 20 ms RMS-energy windows, DC-offset removal, an adaptive background floor and separate onset/quiet thresholds. It does not perform transcription or store a second copy of audio. The estimator measures audio samples as well as elapsed time, resets on an audio gap over 500 ms, and ignores malformed or oversized packets for detection. Missing audio is not counted as silence. Processing starts only after the browser reports Listening. The detector is an energy heuristic, not a model that can reliably distinguish voices from music or nearby speech; sustained background noise may prevent auto-send and loud background sounds can look like speech. Test in quiet rooms and noisy conditions before relying on it.
+
+Install plugin 0.5.7 with Android companion 0.5.3. No extra dependencies, protocol changes, or Android rebuild are needed. Automated tests use synthetic PCM to cover the silence boundary, resumed speech, initial quiet, impulses, moderate noise, frame gaps, manual overrides, disconnects, and unchanged follow-ups. Real G2 microphones and firmware event cadence still require hardware validation.
 
 ## Validation
 

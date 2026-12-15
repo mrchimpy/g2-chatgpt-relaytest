@@ -2,7 +2,8 @@
 // the G2 Relay Android app on the same phone, read the whole conversation.
 //
 //   open          fresh conversation, then one automatic recording
-//   tap           submit the automatic recording
+//   silence       submit the launch recording after six seconds of quiet
+//   tap           submit the automatic recording immediately
 //   hold          subsequent turns: talk while pressed, release to submit
 //   swipe up/down scroll the conversation by a screen
 //   double tap    menu (while talking: cancel)
@@ -50,6 +51,7 @@ const LINE_UNITS = Number(params.get('units') ?? 48)
 const BODY_LINES = Number(params.get('lines') ?? 8)
 const MAX_TALK_MS = 60_000
 const MIN_TALK_MS = 800
+const AUTO_SEND_SILENCE_MS = 6_000
 const CACHE_KEY = 'chatrelay.history'
 const CACHE_TURNS = 20
 
@@ -135,6 +137,8 @@ let launchAwaitingNewChat = false
 const LAUNCH_NEW_CHAT_TIMEOUT_MS = 20_000
 let launchNewChatTimer: ReturnType<typeof setTimeout> | null = null
 let recordingOrigin: 'launch' | 'hold' | null = null
+let launchSilence: LaunchSilenceDetector | null = null
+let pendingStopIntent: { sendIt: boolean } | null = null
 
 function clearLaunchNewChatWait() {
   launchAwaitingNewChat = false
@@ -290,8 +294,12 @@ function statusLine(lines: number): string {
     }
     case 'starting':
       return '◎ Preparing dictation…'
-    case 'listening':
+    case 'listening': {
+      const remaining = launchSilence?.remainingMs(now)
+      if (remaining != null) return `● Auto-send in ${Math.max(1, Math.ceil(remaining / 1000))}s`
+      if (launchSilence?.audioInterrupted(now)) return '○ Audio interrupted · Tap to send'
       return `● Listening ${secs(now - st.talkStartedAt)}s`
+    }
     case 'waiting':
       return `… ${st.detail || 'Processing'} ${secs(now - st.stoppedAt)}s`
     case 'replying':
@@ -606,6 +614,8 @@ function onMessage(msg: any) {
       if (msg.s === 'error') {
         cancelLaunchStart()
         recordingOrigin = null
+        launchSilence = null
+        pendingStopIntent = null
         st.notice = ''
         st.phase = 'error'
         st.detail = errorText(String(msg.error ?? 'Unknown error'))
@@ -648,6 +658,8 @@ function onMessage(msg: any) {
 function pageLost() {
   cancelLaunchStart()
   recordingOrigin = null
+  launchSilence = null
+  pendingStopIntent = null
   if (talkTimer) clearInterval(talkTimer)
   talkTimer = null
   void bridge.audioControl(false)
@@ -670,6 +682,108 @@ function newChat() {
   void saveCache()
 }
 
+// --- launch-only audio endpoint detection -----------------------------------
+// The Even SDK supplies signed 16-bit little-endian PCM at 16 kHz. Analyze
+// 20 ms windows, without changing or retaining the audio sent to the broker.
+// This is an adaptive energy detector, not a speech-recognition model. Its
+// conservative thresholds favor continued listening over premature submission.
+const PCM_SAMPLES_PER_MS = 16
+const PCM_WINDOW_MS = 20
+const PCM_WINDOW_SAMPLES = PCM_SAMPLES_PER_MS * PCM_WINDOW_MS
+const PCM_GAP_MS = 500
+const SPEECH_ARM_MS = 200
+
+class LaunchSilenceDetector {
+  private noiseDb = -58
+  private evidenceMs = 0
+  private armed = false
+  private quietMs = 0
+  private quietSince: number | null = null
+  private lastAudioAt: number | null = null
+  private samples = 0
+  private sum = 0
+  private sumSquares = 0
+
+  private resetQuiet() {
+    this.quietMs = 0
+    this.quietSince = null
+  }
+
+  private resetWindow() {
+    this.samples = this.sum = this.sumSquares = 0
+  }
+
+  private interrupt() {
+    // A lost/delayed audio event is not evidence of quiet. Require a fresh,
+    // continuous quiet interval after a gap, and discard incomplete windows.
+    this.resetQuiet()
+    this.resetWindow()
+    this.evidenceMs = 0
+    this.lastAudioAt = null
+  }
+
+  audioInterrupted(now: number): boolean {
+    return this.lastAudioAt !== null && now - this.lastAudioAt > PCM_GAP_MS
+  }
+
+  remainingMs(now: number): number | null {
+    if (!this.armed || this.quietSince === null || this.lastAudioAt === null || this.audioInterrupted(now)) return null
+    // Require both actual received quiet audio and elapsed time; timers or
+    // a burst of buffered events cannot invent missing seconds of silence.
+    const observedMs = Math.min(this.quietMs, Math.max(0, now - this.quietSince))
+    return Math.max(0, AUTO_SEND_SILENCE_MS - observedMs)
+  }
+
+  push(pcm: Uint8Array, now: number): boolean {
+    if (!pcm.length || pcm.length % 2 !== 0 || pcm.length / 2 / PCM_SAMPLES_PER_MS > PCM_GAP_MS) {
+      this.interrupt()
+      return false
+    }
+    if (this.audioInterrupted(now)) this.interrupt()
+    this.lastAudioAt = now
+    const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength)
+    const count = pcm.length / 2
+    for (let i = 0; i < count; i++) {
+      const sample = view.getInt16(i * 2, true) / 32768
+      this.sum += sample
+      this.sumSquares += sample * sample
+      if (++this.samples < PCM_WINDOW_SAMPLES) continue
+      const mean = this.sum / this.samples
+      const variance = Math.max(1e-12, this.sumSquares / this.samples - mean * mean)
+      const db = 10 * Math.log10(variance)
+      this.resetWindow()
+
+      // Hysteresis: a stronger signal arms detection, while quieter activity
+      // still interrupts the countdown. Adapt the floor on background only,
+      // never by averaging a loud spoken passage into the background.
+      const speechDb = Math.max(-44, this.noiseDb + 12)
+      const quietDb = Math.max(-48, this.noiseDb + 8)
+      if (!this.armed) {
+        if (db >= speechDb) this.evidenceMs += PCM_WINDOW_MS
+        else this.evidenceMs = Math.max(0, this.evidenceMs - PCM_WINDOW_MS)
+        if (this.evidenceMs >= SPEECH_ARM_MS) this.armed = true
+      }
+      if (db < quietDb || (!this.armed && db < speechDb)) {
+        const target = Math.max(-80, Math.min(-35, db))
+        this.noiseDb += (target - this.noiseDb) * (target < this.noiseDb ? 0.05 : 0.015)
+      }
+
+      if (!this.armed || db >= quietDb) {
+        this.resetQuiet()
+      } else {
+        // Timestamp each window within a batched event, not just the event
+        // itself. Partial windows are carried into the next valid packet.
+        const endAt = now - (count - i - 1) / PCM_SAMPLES_PER_MS
+        if (this.quietSince === null) this.quietSince = endAt - PCM_WINDOW_MS
+        this.quietMs += PCM_WINDOW_MS
+      }
+    }
+    // Evaluate only after the entire packet: a loud tail in this packet must
+    // be allowed to reset a countdown that would have expired mid-packet.
+    return this.remainingMs(now) === 0
+  }
+}
+
 // --- talking ---------------------------------------------------------------
 let talkTimer: ReturnType<typeof setInterval> | null = null
 
@@ -678,6 +792,7 @@ async function startTalk(origin: 'launch' | 'hold' = 'hold') {
   if (st.ws !== 'open' || !st.page) return render()
   if (closingHud || st.list || busy()) return
   recordingOrigin = origin
+  launchSilence = origin === 'launch' ? new LaunchSilenceDetector() : null
   st.phase = 'starting'
   st.live = { user: '', reply: '', done: false }
   st.frames = 0
@@ -692,9 +807,10 @@ async function startTalk(origin: 'launch' | 'hold' = 'hold') {
   if (talkTimer) clearInterval(talkTimer)
   const ok = await bridge.audioControl(true, AudioInputSource.Glasses)
   // The page may already have refused the turn (another chat, a reply still going).
-  if (st.phase !== 'starting' && st.phase !== 'listening') return void bridge.audioControl(false)
+  if (recordingOrigin === null || (st.phase !== 'starting' && st.phase !== 'listening')) return void bridge.audioControl(false)
   if (!ok) {
     recordingOrigin = null
+    launchSilence = null
     st.phase = 'error'
     st.detail = 'Glasses microphone did not start.'
     st.live = null
@@ -717,15 +833,26 @@ async function startTalk(origin: 'launch' | 'hold' = 'hold') {
 }
 
 async function stopTalk(sendIt: boolean) {
-  if (recordingOrigin === null) return
+  if (recordingOrigin === null) {
+    // Honor cancellation until the pending microphone shutdown actually
+    // sends the stop command; a concurrent tap cannot submit a second turn.
+    if (!sendIt && pendingStopIntent) pendingStopIntent.sendIt = false
+    return
+  }
   const live = st.live
+  const intent = { sendIt }
+  pendingStopIntent = intent
   recordingOrigin = null
+  launchSilence = null
   if (talkTimer) clearInterval(talkTimer)
   talkTimer = null
   await bridge.audioControl(false)
   // A disconnect/error or a different turn may arrive while the bridge stops
   // capture. Do not overwrite that state or submit the stale turn afterward.
+  if (pendingStopIntent !== intent) return
+  pendingStopIntent = null
   if (st.live !== live || (st.phase !== 'starting' && st.phase !== 'listening')) return
+  sendIt = intent.sendIt
   st.stoppedAt = performance.now()
   // A brush of the touchpad records next to nothing, and ChatGPT answers that
   // with an empty transcript: drop it instead.
@@ -779,9 +906,17 @@ async function closeHudImmediately() {
 bridge.onEvenHubEvent(event => {
   if (closingHud) return
   if (event.audioEvent) {
-    if (st.phase === 'starting' || st.phase === 'listening') {
+    if (recordingOrigin !== null && (st.phase === 'starting' || st.phase === 'listening')) {
       st.frames++
-      if (ws?.readyState === WebSocket.OPEN) ws.send(new Uint8Array(event.audioEvent.audioPcm))
+      const pcm = new Uint8Array(event.audioEvent.audioPcm)
+      if (ws?.readyState === WebSocket.OPEN) {
+        ws.send(pcm)
+        const now = performance.now()
+        if (st.phase === 'listening' && recordingOrigin === 'launch' && now - st.talkStartedAt < MAX_TALK_MS &&
+            launchSilence?.push(pcm, now)) {
+          void stopTalk(true)
+        }
+      }
     }
     return
   }

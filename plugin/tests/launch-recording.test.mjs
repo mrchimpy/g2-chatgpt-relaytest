@@ -520,3 +520,191 @@ for (const failure of ['timeout', 'browser error', 'invalid acknowledgement', 'c
     assert.equal(f.microphones.filter(call => call.enabled).length, 0)
   })
 }
+
+ 
+// Synthetic, deterministic PCM only; no microphone, account or network access.
+// A sinusoid exercises the actual signed little-endian sample decoder.
+function pcmWindow(amplitude, ms = 100, dc = 0) {
+  const samples = 16 * ms
+  const data = Buffer.alloc(samples * 2)
+  for (let i = 0; i < samples; i++) data.writeInt16LE(Math.round(dc + amplitude * Math.sin(2 * Math.PI * i / 40)), i * 2)
+  return data
+}
+
+async function feed(f, amplitude, ms, dc = 0) {
+  for (let left = ms; left > 0;) {
+    const chunk = Math.min(left, 100)
+    await f.advance(chunk)
+    await f.audio(pcmWindow(amplitude, chunk, dc))
+    left -= chunk
+  }
+}
+
+test('continuous quiet before speech, including microphone DC offset, never auto-submits', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 0, 6500, 1200)
+  await feed(f, 50, 6500)
+  assert.equal(f.sent('stop').length, 0)
+  assert.equal(f.sent('cancel').length, 0)
+  assert.doesNotMatch(f.display.get('status'), /Auto-send/)
+})
+
+test('launch auto-submits once after six seconds of actual quiet PCM, not five', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 50, 500)
+  await feed(f, 3500, 400)
+  await feed(f, 50, 5000)
+  assert.equal(f.sent('stop').length, 0)
+  assert.match(f.display.get('status'), /Auto-send in [12]s/)
+  await feed(f, 50, 980)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 50, 20)
+  assert.equal(f.sent('stop').length, 1)
+  assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
+  await feed(f, 50, 1000)
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('speaking again resets the full six-second interval', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 3000, 400)
+  await feed(f, 50, 5000)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 3000, 300)
+  await feed(f, 50, 5900)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 50, 100)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('a short isolated impulse does not arm submission', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 5000, 60)
+  await feed(f, 0, 6500)
+  assert.equal(f.sent('stop').length, 0)
+})
+
+test('adaptive quiet floor handles steady modest background audio', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 150, 2500)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 4500, 400)
+  await feed(f, 150, 6000)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('a frame gap cannot substitute for quiet audio and resets the countdown', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 3500, 300)
+  await feed(f, 50, 3000)
+  await f.advance(7000)
+  assert.equal(f.sent('stop').length, 0)
+  assert.match(f.display.get('status'), /Audio interrupted/)
+  await feed(f, 50, 5900)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 50, 100)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('malformed and oversized PCM events cannot count as quiet', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 3500, 400)
+  await feed(f, 50, 5000)
+  await f.audio([0])
+  await f.audio(pcmWindow(0, 6000))
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 50, 5900)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 50, 100)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('a burst of quiet PCM callbacks cannot advance the elapsed silence clock', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 3500, 400)
+  for (let i = 0; i < 60; i++) await f.audio(pcmWindow(50))
+  assert.equal(f.sent('stop').length, 0)
+  await f.advance(6000)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 50, 6000)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('speech while preparing dictation does not arm auto-send before Listening', async t => {
+  const f = await fixture(t)
+  await f.ready({ listening: false })
+  await feed(f, 4000, 400)
+  await f.receive({ t: 'status', s: 'listening' })
+  await feed(f, 0, 6500)
+  assert.equal(f.sent('stop').length, 0)
+  await feed(f, 4000, 400)
+  await feed(f, 0, 6000)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+for (const cancel of [false, true]) {
+  test(`manual ${cancel ? 'double-tap cancellation' : 'single-tap submission'} overrides a running countdown`, async t => {
+    const f = await fixture(t)
+    await f.ready()
+    await feed(f, 3500, 400)
+    await feed(f, 50, 3000)
+    await f.gesture(cancel ? GESTURE.double : GESTURE.tap)
+    await feed(f, 50, 7000)
+    assert.equal(f.sent('stop').length, cancel ? 0 : 1)
+    assert.equal(f.sent('cancel').length, cancel ? 1 : 0)
+    assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
+  })
+}
+
+test('double tap can cancel an automatic stop while microphone shutdown is pending', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 3500, 400)
+  await feed(f, 50, 5900)
+  f.deferMicrophoneStop()
+  await feed(f, 50, 100)
+  assert.equal(f.sent('stop').length, 0)
+  await f.gesture(GESTURE.double)
+  await f.releaseMicrophoneStop()
+  assert.equal(f.sent('stop').length, 0)
+  assert.equal(f.sent('cancel').length, 1)
+})
+
+test('disconnect during automatic stop does not submit a stale recording', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 3500, 400)
+  await feed(f, 50, 5900)
+  f.deferMicrophoneStop()
+  await feed(f, 50, 100)
+  await f.disconnect()
+  await f.releaseMicrophoneStop()
+  assert.equal(f.sent('stop').length, 0)
+})
+
+test('subsequent held follow-up ignores six seconds of quiet and submits only on release', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await feed(f, 3500, 400)
+  await feed(f, 50, 6000)
+  assert.equal(f.sent('stop').length, 1)
+  await f.receive({ t: 'transcript', text: 'First prompt' })
+  await f.receive({ t: 'reply', text: 'First answer', done: true, chat: 'live-chat' })
+  await f.gesture(GESTURE.hold)
+  await f.receive({ t: 'status', s: 'listening' })
+  await feed(f, 3500, 400)
+  await feed(f, 50, 7500)
+  assert.equal(f.sent('stop').length, 1)
+  assert.doesNotMatch(f.display.get('status'), /Auto-send/)
+  await f.gesture(GESTURE.release)
+  assert.equal(f.sent('stop').length, 2)
+})
