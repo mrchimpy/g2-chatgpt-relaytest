@@ -1,7 +1,11 @@
 package com.g2codeterminal.relay
 
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import java.lang.ref.WeakReference
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
@@ -28,8 +32,11 @@ import org.json.JSONObject
  * Glasses messages go to the page and page messages to the glasses (and ctl);
  * the broker adds {"t": "peer"} notices when a side connects or leaves.
  */
-class Broker(port: Int) : WebSocketServer(InetSocketAddress(LOOPBACK, port)) {
+class Broker(port: Int, private val audio: AudioManager) : WebSocketServer(InetSocketAddress(LOOPBACK, port)) {
     private val roles = ConcurrentHashMap<WebSocket, String>()
+    // Test sockets never enter roles, so they cannot talk to the browser,
+    // receive history, cause peer events or inject audio into any turn.
+    private val checks = ConcurrentHashMap<WebSocket, WeakReference<PhoneCheck>>()
     private val other = mapOf("glasses" to "page", "page" to "glasses", "ctl" to "page")
 
     // Audio of the current turn, from glasses "start" to "stop".
@@ -54,6 +61,36 @@ class Broker(port: Int) : WebSocketServer(InetSocketAddress(LOOPBACK, port)) {
             return
         }
         val origin = handshake.getFieldValue("Origin")
+        if (role == "glasses" && Build.VERSION.SDK_INT >= 31) {
+            val uri = Uri.parse(handshake.resourceDescriptor)
+            val launch = uri.getQueryParameter("launch")?.takeIf { it.matches(Regex("[a-f0-9]{32}")) }
+            val local = origin.matches(Regex("https?://(127[.]0[.]0[.]1|localhost)(:[0-9]+)?"))
+            val decision = PhoneCheck.sessions.open(launch, uri.getQueryParameter("resume") == "1", local)
+            when (decision.mode) {
+                MicSessions.Mode.CHECK -> {
+                    val check = requireNotNull(decision.request)
+                    checks[conn] = WeakReference(check)
+                    PhoneCheck.report(conn, launch!!, "pending")
+                    check.attach(conn, launch)
+                    return
+                }
+                MicSessions.Mode.REJECT -> {
+                    if (launch != null) {
+                        PhoneCheck.report(conn, launch, "pending")
+                        PhoneCheck.report(conn, launch, "blocked")
+                    }
+                    conn.close(CloseFrame.POLICY_VALIDATION, "check unavailable")
+                    return
+                }
+                MicSessions.Mode.CHAT -> {
+                    // Discovery only. This build keeps real ChatGPT turns on G2.
+                    val start = SystemClock.elapsedRealtime()
+                    val candidate = runCatching { Headset.discover(audio) }.getOrNull()
+                    Log.i(MIC_TAG, "launch eligibleBT=${candidate != null} chat=G2 discoveryMs=${SystemClock.elapsedRealtime() - start}")
+                }
+                MicSessions.Mode.RESUME -> Log.i(MIC_TAG, "resumed chat=G2")
+            }
+        }
         // Only this app's own extension may act as the page: the Firefox
         // prototype's extension dials the same port and would start a second
         // dictation on every glasses command.
@@ -68,6 +105,7 @@ class Broker(port: Int) : WebSocketServer(InetSocketAddress(LOOPBACK, port)) {
     }
 
     override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
+        checks.remove(conn)?.get()?.cancel()
         val role = roles.remove(conn) ?: return
         Log.i(TAG, "$role disconnected ($code $reason)")
         if (role == "glasses") turnEnd()
@@ -87,6 +125,12 @@ class Broker(port: Int) : WebSocketServer(InetSocketAddress(LOOPBACK, port)) {
     }
 
     override fun onMessage(conn: WebSocket, message: String) {
+        checks[conn]?.let {
+            if (message.length <= 64 && runCatching { JSONObject(message).optString("t") }.getOrNull() == "bt-end") {
+                it.get()?.cancel()
+            }
+            return
+        }
         val role = roles[conn] ?: return
         val obj = try {
             JSONObject(message)

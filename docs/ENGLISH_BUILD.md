@@ -1,8 +1,31 @@
 # English fork: build and install
 
-This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID and loopback protocol are unchanged.
+This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID stays the same. Version 0.6.0 adds a separate local Bluetooth check to the loopback protocol.
 
-Versions: Even Hub plugin 0.5.10; Android companion 0.5.3 (versionCode 20).
+Use Even Hub plugin 0.6.0 with Android companion 0.6.0 (versionCode 21).
+
+## Bluetooth check in 0.6.0
+
+**Normal chat still uses the G2.** Each new plugin instance identifies itself to the companion. On Android 12 or later, the companion checks for a compatible headset once at launch. A reconnect retains the same launch ID. Opening a normal chat never starts an Android recorder, even if earbuds are connected. Leave the companion microphone permission denied to use discovery and G2 chat alone. Look for `Recording over G2` on automatic and held turns. The six-second countdown takes precedence during silence.
+
+**The active check is optional.** Android only reports the [actual input route](https://developer.android.com/reference/android/media/AudioRecord#getRoutedDevice()) after capture starts. The OS could briefly activate an internal microphone at startup or on route loss. If any internal mic activation is unacceptable, skip the active check. The companion never selects a built-in microphone. A requested or preferred device alone cannot pass verification.
+
+1. Install both 0.6.0 builds and open the Android companion. Exit My Relay on the glasses. Connect one headset with call audio enabled.
+2. In the companion, tap **BT test**, read the warning and continue. Allow microphone access for the test only. Keep the companion visible and the phone unlocked.
+3. When prompted, launch My Relay from the glasses within 45 seconds. A fresh test session has no ChatGPT connection. Confirm the correct headset on the phone and tap **Start**. If the name is unfamiliar, cancel.
+4. Expect `Recording over BT` with the usual timer once the input is verified. Speak and pause. The level in dBFS appears only on the phone. The check ends after 15 seconds. Tap to stop, double-tap to cancel, or close the phone dialog. No test audio is saved or sent to the browser.
+5. Repeat once and disconnect the earbuds during the check. Expect cancellation without switching microphones. Leaving the phone activity or losing the plugin connection also stops the check. If there is no usable mic, more than one candidate, or incomplete routing evidence, the check closes without starting a chat.
+6. Double-tap for the menu and tap Exit. Reopen normally to resume G2 chat. The phone must authorize every new test.
+
+For targeted logs in Termux, choose the device serial from the first column of `adb devices -l` and run the following.
+
+```sh
+adb -s "YOUR_DEVICE_SERIAL" logcat -v time -T 1 G2RelayMic:I '*:S' | tee /sdcard/Download/G2Relay-mic.txt
+```
+
+The dedicated tag contains route types, eligibility, timing and stop reasons. Avoid sharing unfiltered relay logs because those can include conversation history. The companion uses the selected SCO or LE headset for the local meter only. It checks the communication device, actual input routes, recording configuration and active microphones before and after each read. Unknown or changing routes abort the check. A launch ID distinguishes retries and grants no recording permissions. Only the phone's Start button can start the check. A test socket can only end its own check.
+
+Run `npm test` and `npm run build` under `plugin/`. Run `./gradlew testDebugUnitTest assembleDebug` under `android/`. Simulated routes, gesture tests and successful builds cannot establish how a particular handset routes Bluetooth or how well the earbuds reject competing voices.
 
 ## GitHub Actions
 
@@ -12,7 +35,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.5.10 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.6.0 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
 
 ## Local build
 

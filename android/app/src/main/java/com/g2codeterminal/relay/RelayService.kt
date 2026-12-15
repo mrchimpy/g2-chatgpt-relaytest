@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -48,7 +49,7 @@ class RelayService : Service() {
                 setReferenceCounted(false)
                 acquire()
             }
-        broker = Broker(BROKER_PORT).also { it.start() }
+        broker = Broker(BROKER_PORT, getSystemService(AudioManager::class.java)).also { it.start() }
         Relay.session(this)
         Relay.listeners += onStatus
     }

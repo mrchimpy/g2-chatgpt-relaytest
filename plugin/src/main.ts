@@ -44,6 +44,10 @@ import {
 
 const params = new URL(location.href).searchParams
 const BROKER = `ws://${params.get('broker') ?? '127.0.0.1:8777'}/?role=glasses`
+// One identity for this plugin instance, including retries. This is for
+// deduplication only. A socket cannot authorize an Android microphone.
+const launchId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
+let hasConnected = false
 // Wrapping budget for the 576 px container, in "units": a CJK or full-width
 // character counts 2, anything else 1. Simulator calibration (?calib=1): 50
 // digits or 24 CJK characters per line, about 28 px per line.
@@ -139,6 +143,7 @@ let launchNewChatTimer: ReturnType<typeof setTimeout> | null = null
 let recordingOrigin: 'launch' | 'hold' | null = null
 let launchSilence: LaunchSilenceDetector | null = null
 let pendingStopIntent: { sendIt: boolean } | null = null
+let glassesMicReady = false
 
 function clearLaunchNewChatWait() {
   launchAwaitingNewChat = false
@@ -152,7 +157,7 @@ function cancelLaunchStart() {
 }
 
 function maybeStartLaunchRecording() {
-  if (!launchPending || !startupReady || closingHud || st.list || st.phase !== 'idle') return
+  if (btTest || !launchPending || !startupReady || closingHud || st.list || st.phase !== 'idle') return
   if (st.ws !== 'open' || ws?.readyState !== WebSocket.OPEN || !st.page || !liveHistoryReceived || st.chat === undefined) return
   // The browser persists across HUD closes. Never auto-record in an existing
   // conversation. Wait for a specifically acknowledged, empty new chat.
@@ -267,6 +272,8 @@ function showLatestTurn() {
 
 // --- rendering ---------------------------------------------------------------
 const secs = (ms: number) => (ms / 1000).toFixed(1)
+const recordingLine = (source: 'G2' | 'BT', startedAt: number) =>
+  `● Recording over ${source} · ${secs(performance.now() - startedAt)}s`
 
 function statusLine(lines: number): string {
   const step = BODY_LINES - 1
@@ -277,6 +284,13 @@ function statusLine(lines: number): string {
   const at = st.top >= last ? total : Math.min(total - 1, Math.ceil(st.top / step) + 1)
   const pos = lines > BODY_LINES || last > 0 ? `  ${st.top < last ? '↓' : ''}${at}/${total}` : ''
   if (st.list) return st.list.title
+  if (btTest) {
+    if (btTest === 'active') return recordingLine('BT', btStartedAt)
+    if (btTest === 'pending') return '◎ Confirm on phone'
+    if (btTest === 'lost') return '× BT mic lost · Cancelled'
+    if (btTest === 'blocked') return '× BT mic unavailable'
+    return '○ Recording stopped'
+  }
   if (st.ws !== 'open') return `○ G2 Relay offline · ${st.ws}`
   if (!st.page) return '○ ChatGPT page not ready'
   const turn = st.turns.length + (st.live ? 1 : 0)
@@ -295,10 +309,11 @@ function statusLine(lines: number): string {
     case 'starting':
       return '◎ Preparing dictation…'
     case 'listening': {
+      if (!glassesMicReady) return '◎ Preparing dictation…'
       const remaining = launchSilence?.remainingMs(now)
       if (remaining != null) return `● Auto-send in ${Math.max(1, Math.ceil(remaining / 1000))}s`
       if (launchSilence?.audioInterrupted(now)) return '○ Audio interrupted · Tap to send'
-      return `● Listening ${secs(now - st.talkStartedAt)}s`
+      return recordingLine('G2', st.talkStartedAt)
     }
     case 'waiting':
       return `… ${st.detail || 'Processing'} ${secs(now - st.stoppedAt)}s`
@@ -320,6 +335,8 @@ function flash(text: string, ms = 2500) {
 
 function hintLine(): string {
   if (st.list) return 'Swipe: select · Tap: open · 2 taps: back'
+  if (btTest) return btTest === 'active' ? 'Tap: stop · 2 taps: cancel'
+    : btTest === 'pending' ? '2 taps: cancel' : '2 taps: menu'
   if (st.notice) return st.notice
   if (launchAwaitingNewChat) return 'Opening new chat · 2 taps: cancel'
   if (launchPending) return 'Starting voice · 2 taps: cancel'
@@ -515,17 +532,62 @@ let ws: WebSocket | null = null
 let backoff = 1000
 const send = (obj: Record<string, unknown>) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(obj))
 
+// A one-shot local check uses a separate session with no browser peer, audio
+// transport or SDK mic. A regular chat can never be converted into a test.
+type BtTest = 'pending' | 'active' | 'lost' | 'blocked' | 'ended'
+let btTest: BtTest | null = null
+let btStartedAt = 0
+let btTimer: ReturnType<typeof setInterval> | null = null
+let btDeadline: ReturnType<typeof setTimeout> | null = null
+let chatSocket = false
+
+function finishBtTest(result: 'lost' | 'blocked' | 'ended', notify = false) {
+  if (btTest !== 'active' && btTest !== 'pending') return
+  btTest = result
+  if (btTimer) clearInterval(btTimer)
+  if (btDeadline) clearTimeout(btDeadline)
+  btTimer = btDeadline = null
+  if (notify) send({ t: 'bt-end' })
+  render()
+}
+
+function testUpdate(event: string) {
+  if (closingHud || chatSocket) return
+  if (event === 'pending' && !btTest) {
+    const ready = launchPending && !st.list && st.phase === 'idle'
+    cancelLaunchStart()
+    btTest = 'pending'
+    st.turns = []
+    st.live = null
+    st.top = 0
+    if (!ready) return finishBtTest('ended', true)
+    btDeadline = setTimeout(() => finishBtTest('blocked', true), 75_000)
+  } else if (event === 'active' && btTest === 'pending') {
+    btTest = 'active'
+    btStartedAt = performance.now()
+    btTimer = setInterval(render, 500)
+  } else if (event === 'ended' || event === 'lost' || event === 'blocked') {
+    return finishBtTest(event)
+  }
+  render()
+}
+
 function connect() {
   liveHistoryReceived = false
-  ws = new WebSocket(BROKER)
-  ws.binaryType = 'arraybuffer'
-  ws.onopen = () => {
+  const socket = new WebSocket(`${BROKER}&launch=${launchId}&resume=${hasConnected ? 1 : 0}`)
+  ws = socket
+  socket.binaryType = 'arraybuffer'
+  socket.onopen = () => {
+    if (ws !== socket) return
+    hasConnected = true
     backoff = 1000
     st.ws = 'open'
     render()
     maybeStartLaunchRecording()
   }
-  ws.onclose = ev => {
+  socket.onclose = ev => {
+    if (ws !== socket || closingHud) return
+    if (btTest) return finishBtTest('lost')
     cancelLaunchStart()
     liveHistoryReceived = false
     st.ws = `retry in ${backoff / 1000}s`
@@ -538,9 +600,16 @@ function connect() {
     setTimeout(connect, backoff)
     backoff = Math.min(backoff * 2, 10_000)
   }
-  ws.onmessage = ev => {
-    if (typeof ev.data !== 'string') return
-    onMessage(JSON.parse(ev.data))
+  socket.onmessage = ev => {
+    if (ws !== socket || socket.readyState !== WebSocket.OPEN || closingHud || typeof ev.data !== 'string') return
+    const msg = JSON.parse(ev.data)
+    if (msg.t === 'bt-check') {
+      if (msg.launch === launchId) testUpdate(msg.event)
+      return
+    }
+    if (btTest) return
+    chatSocket = true
+    onMessage(msg)
   }
 }
 
@@ -806,9 +875,11 @@ let talkTimer: ReturnType<typeof setInterval> | null = null
 
 async function startTalk(origin: 'launch' | 'hold' = 'hold') {
   cancelLaunchStart()
+  if (btTest) return
   if (st.ws !== 'open' || !st.page) return render()
   if (closingHud || st.list || busy()) return
   recordingOrigin = origin
+  glassesMicReady = false
   launchSilence = origin === 'launch' ? new LaunchSilenceDetector() : null
   st.phase = 'starting'
   st.live = { user: '', reply: '', done: false }
@@ -822,7 +893,9 @@ async function startTalk(origin: 'launch' | 'hold' = 'hold') {
   send(st.chat === undefined ? { t: 'start' } : { t: 'start', chat: st.chat })
   // Never leave a second timer running (a leaked one kept sending "stop" every 500 ms).
   if (talkTimer) clearInterval(talkTimer)
+  const turn = st.live
   const ok = await bridge.audioControl(true, AudioInputSource.Glasses)
+  if (st.live !== turn && recordingOrigin !== null) return
   // The page may already have refused the turn (another chat, a reply still going).
   if (recordingOrigin === null || (st.phase !== 'starting' && st.phase !== 'listening')) return void bridge.audioControl(false)
   if (!ok) {
@@ -834,6 +907,8 @@ async function startTalk(origin: 'launch' | 'hold' = 'hold') {
     send({ t: 'cancel' })
     return render()
   }
+  glassesMicReady = true
+  render()
   talkTimer = setInterval(() => {
     if (st.phase !== 'listening' && st.phase !== 'starting') {
       if (talkTimer) clearInterval(talkTimer)
@@ -922,6 +997,17 @@ async function closeHudImmediately() {
 
 bridge.onEvenHubEvent(event => {
   if (closingHud) return
+  if (btTest && !st.list) {
+    if (event.audioEvent) return
+    const type = eventTypeOf(event.sysEvent) ?? eventTypeOf(event.textEvent)
+    if (btTest === 'pending' || btTest === 'active') {
+      if (type === OsEventTypeList.DOUBLE_CLICK_EVENT ||
+          (btTest === 'active' && type === OsEventTypeList.CLICK_EVENT)) finishBtTest('ended', true)
+    } else if (type === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+      void openList({ title: 'Menu', items: [EXIT_MENU_ITEM, { name: 'Back', run: () => {} }] })
+    }
+    return
+  }
   if (event.audioEvent) {
     if (recordingOrigin !== null && (st.phase === 'starting' || st.phase === 'listening')) {
       st.frames++

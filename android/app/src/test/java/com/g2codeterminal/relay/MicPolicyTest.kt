@@ -1,0 +1,107 @@
+package com.g2codeterminal.relay
+
+import android.media.AudioDeviceInfo.TYPE_BLE_HEADSET
+import android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER
+import android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+import android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+import android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC
+import com.g2codeterminal.relay.MicPolicy.Port
+import com.g2codeterminal.relay.MicPolicy.Mic
+import com.g2codeterminal.relay.MicSessions.Mode
+import org.junit.Assert.*
+import org.junit.Test
+
+class MicPolicyTest {
+    private val out = Port(9, TYPE_BLUETOOTH_SCO, "earbuds")
+    private val input = Port(17, TYPE_BLUETOOTH_SCO, "earbuds")
+    private val phone = Port(1, TYPE_BUILTIN_MIC, "")
+    private val pair = MicPolicy.select(listOf(out), listOf(phone, input))!!
+
+    @Test fun onlyRecognizedHeadsetPairsAreEligible() {
+        for (type in listOf(TYPE_BLUETOOTH_SCO, TYPE_BLE_HEADSET)) {
+            val a = out.copy(type = type)
+            val b = input.copy(type = type)
+            assertEquals(MicPolicy.Pairing(a, b), MicPolicy.select(listOf(a), listOf(b, phone)))
+        }
+        for (type in listOf(TYPE_BLUETOOTH_A2DP, TYPE_BLE_SPEAKER, TYPE_BUILTIN_MIC)) {
+            assertNull(MicPolicy.select(listOf(out.copy(type = type)), listOf(input.copy(type = type))))
+        }
+        assertNull(MicPolicy.select(emptyList(), listOf(phone)))
+        assertNull(MicPolicy.select(listOf(out), listOf(phone)))
+        assertNull(MicPolicy.select(listOf(out.copy(type = TYPE_BLUETOOTH_A2DP)), listOf(input)))
+    }
+
+    @Test fun noGuessingBetweenHeadsetsOrProfiles() {
+        for (other in listOf(input.copy(type = TYPE_BLE_HEADSET), input.copy(address = "other"), input.copy(id = 0))) {
+            assertNull(MicPolicy.select(listOf(out), listOf(other)))
+        }
+        assertNull(MicPolicy.select(listOf(out, out.copy(id = 12)), listOf(input)))
+        assertNull(MicPolicy.select(listOf(out), listOf(input, input.copy(id = 5))))
+    }
+
+    private fun ok(
+        output: Port? = out, routed: List<Port> = listOf(input), config: Port? = input,
+        mics: List<Mic> = listOf(Mic(input.id, input.type)), silent: Boolean = false,
+    ) = MicPolicy.verified(pair, output, routed, config, mics, silent)
+
+    @Test fun allActiveEvidenceMustAgree() {
+        assertTrue(ok())
+        assertFalse(ok(output = null))
+        assertFalse(ok(output = out.copy(id = 11)))
+        assertFalse(ok(routed = emptyList()))
+        assertFalse(ok(config = null))
+        assertFalse(ok(mics = emptyList()))
+        assertFalse(ok(silent = true))
+    }
+
+    @Test fun builtInOrMultipleInputsAlwaysAbort() {
+        assertFalse(ok(routed = listOf(phone)))
+        assertFalse(ok(routed = listOf(input, phone)))
+        assertFalse(ok(config = phone))
+        assertFalse(ok(mics = listOf(Mic(phone.id, phone.type))))
+        assertFalse(ok(mics = listOf(Mic(input.id, phone.type))))
+        assertFalse(ok(mics = listOf(Mic(input.id, input.type), Mic(phone.id, phone.type))))
+        assertFalse(ok(routed = listOf(input.copy(id = 44))))
+        assertFalse(ok(config = input.copy(address = "other")))
+        assertFalse(ok(routed = listOf(input.copy(type = TYPE_BUILTIN_MIC))))
+    }
+
+    @Test fun everyFreshChatDiscoversOnceButAReconnectDoesNot() {
+        val sessions = MicSessions<Any>()
+        assertEquals(Mode.CHAT, sessions.open("a", false, true).mode)
+        assertEquals(Mode.RESUME, sessions.open("a", false, true).mode)
+        assertEquals(Mode.RESUME, sessions.open("a", true, true).mode)
+        assertEquals(Mode.CHAT, sessions.open("b", false, true).mode)
+        assertEquals(Mode.CHAT, sessions.open(null, false, true).mode)
+        assertEquals(Mode.RESUME, MicSessions<Any>().open("a", true, true).mode)
+    }
+
+    @Test fun onePhoneActionCanOnlyReserveOneFreshLocalInstance() {
+        val sessions = MicSessions<Any>()
+        val ticket = Any()
+        assertTrue(sessions.arm(ticket))
+        assertFalse(sessions.arm(Any()))
+        assertEquals(Mode.REJECT, sessions.open(null, false, true).mode)
+        assertEquals(Mode.REJECT, sessions.open("old", true, true).mode)
+        assertEquals(Mode.REJECT, sessions.open("foreign", false, false).mode)
+        val check = sessions.open("x", false, true)
+        assertEquals(Mode.CHECK, check.mode)
+        assertSame(ticket, check.request)
+        sessions.release(Any())
+        assertEquals(Mode.REJECT, sessions.open("y", false, true).mode)
+        sessions.release(ticket)
+        assertEquals(Mode.REJECT, sessions.open("x", true, true).mode)
+        assertEquals(Mode.REJECT, sessions.open("y", true, true).mode)
+        assertEquals(Mode.CHAT, sessions.open("fresh", false, true).mode)
+    }
+
+    @Test fun disarmingBeforeLaunchCannotStartCapture() {
+        val sessions = MicSessions<Any>()
+        val arm = Any()
+        sessions.arm(arm)
+        sessions.release(arm)
+        val decision = sessions.open("a", false, true)
+        assertEquals(Mode.CHAT, decision.mode)
+        assertNull(decision.request)
+    }
+}

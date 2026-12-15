@@ -32,6 +32,8 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
   let currentPage
   let deferNextStop = false
   let releaseStop = null
+  let releaseStart = null
+  let deferNextStart = false
   const timers = new Map()
   const events = []
   const microphones = []
@@ -98,6 +100,10 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
     async audioControl(enabled, source) {
       events.push(enabled ? 'microphone-on' : 'microphone-off')
       microphones.push({ enabled, source })
+      if (enabled && deferNextStart) {
+        deferNextStart = false
+        return new Promise(resolve => { releaseStart = resolve })
+      }
       if (!enabled && deferNextStop) {
         deferNextStop = false
         return new Promise(resolve => { releaseStop = resolve })
@@ -156,6 +162,7 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
   }
   const context = createContext({
     sdk,
+    crypto: globalThis.crypto,
     URL,
     location: { href: 'http://plugin.test/' },
     performance: { now: () => now },
@@ -186,6 +193,8 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
     events, microphones, frames, shutdowns, sockets, display,
     sent: type => messages.filter(message => message.t === type),
     open, receive, gesture, select, ready, advance,
+    deferMicrophoneStart() { deferNextStart = true },
+    async releaseMicrophoneStart() { releaseStart(true); await flush() },
     async disconnect() { currentSocket().close(); await flush() },
     deferMicrophoneStop() { deferNextStop = true },
     async releaseMicrophoneStop() {
@@ -848,3 +857,96 @@ test('sustained noise between -48 and -46 dBFS no longer resets the countdown', 
   await feed(f, 210, 20)
   assert.equal(f.sent('stop').length, 1)
 })
+
+const launch = f => new URL(f.sockets.at(-1).url).searchParams.get('launch')
+const bt = (f, event) => f.receive({ t: 'bt-check', launch: launch(f), event })
+
+test('one launch identity per plugin instance, retained only on socket retry', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  const id = launch(f)
+  assert.match(id, /^[a-f0-9]{32}$/)
+  assert.match(f.sockets[0].url, /resume=0$/)
+  await f.disconnect()
+  await f.advance(1000)
+  assert.equal(launch(f), id)
+  assert.match(f.sockets[1].url, /resume=1$/)
+  assert.notEqual(launch(await fixture(t)), id)
+})
+
+test('normal and held turns name G2 only after both capture and dictation are ready', async t => {
+  const f = await fixture(t)
+  f.deferMicrophoneStart()
+  await f.ready()
+  await f.advance(240) // allow the throttled BLE status update to arrive
+  assert.match(f.display.get('status'), /Preparing/)
+  await f.releaseMicrophoneStart()
+  await f.advance(1000)
+  assert.equal(f.display.get('status'), '● Recording over G2 · 1.2s')
+  await bt(f, 'pending')
+  await bt(f, 'active')
+  assert.match(f.display.get('status'), /Recording over G2/)
+  await f.gesture(GESTURE.double)
+  await f.gesture(GESTURE.hold)
+  await f.advance(240)
+  assert.match(f.display.get('status'), /Preparing/)
+  await f.receive({ t: 'status', s: 'listening', source: 'BT' })
+  await f.advance(240)
+  assert.match(f.display.get('status'), /Recording over G2/)
+  assert.match(f.display.get('hint'), /Release: send/)
+  assert.ok(f.microphones.filter(x => x.enabled).every(x => x.source === 0))
+})
+
+test('local check cannot send browser commands or audio, including stale SDK events', async t => {
+  const f = await fixture(t, { cache: { turns: [{ user: 'cached', reply: 'old' }] } })
+  await f.open()
+  await bt(f, 'pending')
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  await f.receive(FRESH_HISTORY)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.receive({ t: 'bt-check', launch: 'wrong', event: 'active' })
+  await f.advance(240)
+  assert.doesNotMatch(f.display.get('status'), /Recording/)
+  assert.doesNotMatch(f.display.get('body'), /cached/)
+  await bt(f, 'active')
+  await f.audio()
+  await f.gesture(GESTURE.hold)
+  await f.gesture(GESTURE.release)
+  await f.advance(1500)
+  assert.equal(f.display.get('status'), '● Recording over BT · 1.5s')
+  assert.doesNotMatch(f.display.get('hint'), /send/)
+  await f.gesture(GESTURE.tap)
+  await f.gesture(GESTURE.hold)
+  await bt(f, 'active')
+  await f.advance(240)
+  assert.equal(f.sent('bt-end').length, 1)
+  assert.doesNotMatch(f.display.get('status'), /Recording over/)
+  assert.equal(f.frames.length, 0)
+  assert.equal(f.microphones.length, 0)
+  for (const type of ['get-history', 'start', 'stop', 'cancel', 'new-chat']) assert.equal(f.sent(type).length, 0)
+  await f.gesture(GESTURE.double)
+  await f.select(undefined)
+  assert.deepEqual(f.shutdowns, [0])
+})
+
+for (const event of ['blocked', 'lost', 'ended', 'disconnect', 'cancel', 'timeout']) {
+  test('BT check stays closed on ' + event + ' with no fallthrough to G2', async t => {
+    const f = await fixture(t)
+    await f.open()
+    await bt(f, 'pending')
+    if (!['blocked', 'cancel', 'timeout'].includes(event)) await bt(f, 'active')
+    if (event === 'disconnect') await f.disconnect()
+    else if (event === 'cancel') await f.gesture(GESTURE.double)
+    else if (event === 'timeout') await f.advance(75_000)
+    else await bt(f, event)
+    await bt(f, 'active')
+    await f.receive({ t: 'peer', page: true })
+    await f.receive(FRESH_HISTORY)
+    await f.gesture(GESTURE.hold)
+    await f.advance(2000)
+    if (event === 'lost' || event === 'disconnect') assert.equal(f.display.get('status'), '× BT mic lost · Cancelled')
+    assert.doesNotMatch(f.display.get('status'), /Recording over/)
+    assert.equal(f.sent('start').length + f.frames.length + f.microphones.length, 0)
+    assert.equal(f.sockets.length, 1)
+  })
+}
