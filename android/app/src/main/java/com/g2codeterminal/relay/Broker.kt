@@ -32,7 +32,11 @@ import org.json.JSONObject
  * Glasses messages go to the page and page messages to the glasses (and ctl);
  * the broker adds {"t": "peer"} notices when a side connects or leaves.
  */
-class Broker(port: Int, private val audio: AudioManager) : WebSocketServer(InetSocketAddress(LOOPBACK, port)) {
+class Broker(
+    port: Int,
+    private val audio: AudioManager,
+    private val checkOnlyStatus: ((ready: Boolean, headset: Boolean?) -> Unit)? = null,
+) : WebSocketServer(InetSocketAddress(LOOPBACK, port)) {
     private val roles = ConcurrentHashMap<WebSocket, String>()
     // Test sockets never enter roles, so they cannot talk to the browser,
     // receive history, cause peer events or inject audio into any turn.
@@ -50,12 +54,13 @@ class Broker(port: Int, private val audio: AudioManager) : WebSocketServer(InetS
     }
 
     override fun onStart() {
+        checkOnlyStatus?.invoke(true, null)
         Log.i(TAG, "broker listening on 127.0.0.1:$port")
     }
 
     override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
         val role = Regex("[?&]role=(\\w+)").find(handshake.resourceDescriptor)?.groupValues?.get(1)
-        if (role == null || role !in other) {
+        if (role == null || role !in other || (checkOnlyStatus != null && role != "glasses")) {
             Log.w(TAG, "rejected ${handshake.resourceDescriptor}")
             conn.close(CloseFrame.POLICY_VALIDATION, "unknown role")
             return
@@ -86,10 +91,24 @@ class Broker(port: Int, private val audio: AudioManager) : WebSocketServer(InetS
                     // Discovery only. This build keeps real ChatGPT turns on G2.
                     val start = SystemClock.elapsedRealtime()
                     val candidate = runCatching { Headset.discover(audio) }.getOrNull()
-                    Log.i(MIC_TAG, "launch eligibleBT=${candidate != null} chat=G2 discoveryMs=${SystemClock.elapsedRealtime() - start}")
+                    checkOnlyStatus?.invoke(true, candidate != null)
+                    val chat = if (checkOnlyStatus == null) "G2" else "off"
+                    Log.i(MIC_TAG, "launch eligibleBT=${candidate != null} chat=$chat discoveryMs=${SystemClock.elapsedRealtime() - start}")
                 }
-                MicSessions.Mode.RESUME -> Log.i(MIC_TAG, "resumed chat=G2")
+                MicSessions.Mode.RESUME -> Log.i(MIC_TAG, "resumed existing session")
             }
+            if (checkOnlyStatus != null && launch != null) {
+                // Passive check. Keep the socket isolated from roles and
+                // show the result on the phone only, without a mic request.
+                PhoneCheck.report(conn, launch, "standby")
+                return
+            }
+        }
+        if (checkOnlyStatus != null) {
+            // This install has no browser or G2 dictation, even after the
+            // phone's one-shot reservation expires.
+            conn.close(CloseFrame.POLICY_VALIDATION, "start a check on the phone first")
+            return
         }
         // Only this app's own extension may act as the page: the Firefox
         // prototype's extension dials the same port and would start a second
@@ -161,7 +180,10 @@ class Broker(port: Int, private val audio: AudioManager) : WebSocketServer(InetS
 
     override fun onError(conn: WebSocket?, ex: Exception) {
         Log.e(TAG, "broker error (${conn?.let { roles[it] } ?: "server"})", ex)
-        if (conn == null) Relay.update { it.copy(phase = "broker error: ${ex.message}") }
+        if (conn == null) {
+            if (checkOnlyStatus != null) checkOnlyStatus.invoke(false, null)
+            else Relay.update { it.copy(phase = "broker error: ${ex.message}") }
+        }
     }
 
     private fun sendTo(role: String, send: (WebSocket) -> Unit) {

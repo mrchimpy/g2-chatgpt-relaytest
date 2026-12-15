@@ -2,20 +2,34 @@
 
 This fork localizes the glasses-side UI and native Android companion, including connection status and notifications. ChatGPT page selectors remain bilingual. The Android application ID stays the same. Version 0.6.0 adds a separate local Bluetooth check to the loopback protocol.
 
-Use Even Hub plugin 0.6.0 with Android companion 0.6.0 (versionCode 21).
+Use Even Hub plugin 0.6.0 with the Android 0.6.0 check build (versionCode 21) for testing. You can keep Android 0.5.3 for regular chat.
 
 ## Bluetooth check in 0.6.0
 
-**Normal chat still uses the G2.** Each new plugin instance identifies itself to the companion. On Android 12 or later, the companion checks for a compatible headset once at launch. A reconnect retains the same launch ID. Opening a normal chat never starts an Android recorder, even if earbuds are connected. Leave the companion microphone permission denied to use discovery and G2 chat alone. Look for `Recording over G2` on automatic and held turns. The six-second countdown takes precedence during silence.
+### Keep the working companion installed
+
+Use the **g2-relay-bt-test** artifact to install **G2 Relay BT Test** alongside the signed-in app. Its application ID ends in `.btcheck`. It uses the same microphone check as the regular 0.6.0 companion, opens no browser and has no foreground service. Each app needs the same loopback port, so run one at a time.
+
+1. Update the private glasses beta to 0.6.0 and install the separate test APK. Keep the existing companion installed.
+2. Exit the plugin on the glasses. In the original Android companion, tap **Exit**. Open **G2 Relay BT Test**. If it reports a port conflict, exit both apps, then reopen only the test app.
+3. **Detection without recording** — With the test app visible, launch My Relay directly. The phone reports whether it sees a single eligible headset. The glasses display `Ready`. No microphone permission is needed. Double-tap and choose Exit, change the headset connection, then relaunch to compare.
+4. For the optional live check, follow the steps below, using **BT test** in the test app. Keep the test app visible. It needs no ChatGPT login.
+5. Exit the plugin and the test app. Reopen the original Android companion and launch the plugin normally. Its G2 recording label works with companion 0.5.3.
+
+The separate **g2-relay-android-en** artifact is the full companion. Use that build only for a clean installation or a matching signing key. Uninstalling a signed-in build to work around a debug certificate mismatch erases its local session.
+
+### Regular chat and the optional live check
+
+**Normal chat still uses the G2.** Each new plugin instance identifies itself to the companion. On Android 12 or later, the 0.6.0 companion checks for a compatible headset once at launch. A reconnect retains the same launch ID. Opening a normal chat never starts an Android recorder, even if earbuds are connected. Leave the companion microphone permission denied to use discovery and G2 chat alone. Look for `Recording over G2` on automatic and held turns. The six-second countdown takes precedence during silence.
 
 **The active check is optional.** Android only reports the [actual input route](https://developer.android.com/reference/android/media/AudioRecord#getRoutedDevice()) after capture starts. The OS could briefly activate an internal microphone at startup or on route loss. If any internal mic activation is unacceptable, skip the active check. The companion never selects a built-in microphone. A requested or preferred device alone cannot pass verification.
 
-1. Install both 0.6.0 builds and open the Android companion. Exit My Relay on the glasses. Connect one headset with call audio enabled.
-2. In the companion, tap **BT test**, read the warning and continue. Allow microphone access for the test only. Keep the companion visible and the phone unlocked.
+1. Exit My Relay on the glasses, leave the test app visible and connect one headset with call audio enabled.
+2. On the phone, tap **BT test**, read the warning and continue. Allow microphone access for the test only. Keep the companion visible and the phone unlocked.
 3. When prompted, launch My Relay from the glasses within 45 seconds. A fresh test session has no ChatGPT connection. Confirm the correct headset on the phone and tap **Start**. If the name is unfamiliar, cancel.
 4. Expect `Recording over BT` with the usual timer once the input is verified. Speak and pause. The level in dBFS appears only on the phone. The check ends after 15 seconds. Tap to stop, double-tap to cancel, or close the phone dialog. No test audio is saved or sent to the browser.
 5. Repeat once and disconnect the earbuds during the check. Expect cancellation without switching microphones. Leaving the phone activity or losing the plugin connection also stops the check. If there is no usable mic, more than one candidate, or incomplete routing evidence, the check closes without starting a chat.
-6. Double-tap for the menu and tap Exit. Reopen normally to resume G2 chat. The phone must authorize every new test.
+6. Double-tap for the menu and tap Exit. Close the test app and open the normal companion to resume G2 chat. The phone must authorize every new test.
 
 For targeted logs in Termux, choose the device serial from the first column of `adb devices -l` and run the following.
 
@@ -25,7 +39,7 @@ adb -s "YOUR_DEVICE_SERIAL" logcat -v time -T 1 G2RelayMic:I '*:S' | tee /sdcard
 
 The dedicated tag contains route types, eligibility, timing and stop reasons. Avoid sharing unfiltered relay logs because those can include conversation history. The companion uses the selected SCO or LE headset for the local meter only. It checks the communication device, actual input routes, recording configuration and active microphones before and after each read. Unknown or changing routes abort the check. A launch ID distinguishes retries and grants no recording permissions. Only the phone's Start button can start the check. A test socket can only end its own check.
 
-Run `npm test` and `npm run build` under `plugin/`. Run `./gradlew testDebugUnitTest assembleDebug` under `android/`. Simulated routes, gesture tests and successful builds cannot establish how a particular handset routes Bluetooth or how well the earbuds reject competing voices.
+Run `npm test` and `npm run build` under `plugin/`. Run `./gradlew testDebugUnitTest assembleDebug assembleBtCheck` under `android/`. Simulated routes, gesture tests and successful builds cannot establish how a particular handset routes Bluetooth or how well the earbuds reject competing voices.
 
 ## GitHub Actions
 

@@ -14,7 +14,7 @@
 
     <application
         android:icon="@android:drawable/sym_action_chat"
-        android:label="G2 Relay"
+        android:label="${relayLabel}"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
         <activity

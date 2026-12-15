@@ -861,6 +861,23 @@ test('sustained noise between -48 and -46 dBFS no longer resets the countdown', 
 const launch = f => new URL(f.sockets.at(-1).url).searchParams.get('launch')
 const bt = (f, event) => f.receive({ t: 'bt-check', launch: launch(f), event })
 
+test('passive headset discovery cannot open either microphone or become a chat', async t => {
+  const f = await fixture(t)
+  await f.open()
+  await bt(f, 'standby')
+  await bt(f, 'active')
+  await f.receive({ t: 'peer', page: true })
+  await f.receive(FRESH_HISTORY)
+  await f.gesture(GESTURE.hold)
+  await f.audio()
+  await f.advance(1000)
+  assert.equal(f.display.get('status'), '○ Ready')
+  assert.equal(f.sent('start').length + f.frames.length + f.microphones.length, 0)
+  await f.gesture(GESTURE.double)
+  await f.select(undefined)
+  assert.deepEqual(f.shutdowns, [0])
+})
+
 test('one launch identity per plugin instance, retained only on socket retry', async t => {
   const f = await fixture(t)
   await f.ready()

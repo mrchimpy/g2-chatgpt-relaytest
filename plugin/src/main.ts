@@ -285,6 +285,7 @@ function statusLine(lines: number): string {
   const pos = lines > BODY_LINES || last > 0 ? `  ${st.top < last ? '↓' : ''}${at}/${total}` : ''
   if (st.list) return st.list.title
   if (btTest) {
+    if (btTest === 'standby') return '○ Ready'
     if (btTest === 'active') return recordingLine('BT', btStartedAt)
     if (btTest === 'pending') return '◎ Confirm on phone'
     if (btTest === 'lost') return '× BT mic lost · Cancelled'
@@ -534,7 +535,7 @@ const send = (obj: Record<string, unknown>) => ws?.readyState === WebSocket.OPEN
 
 // A one-shot local check uses a separate session with no browser peer, audio
 // transport or SDK mic. A regular chat can never be converted into a test.
-type BtTest = 'pending' | 'active' | 'lost' | 'blocked' | 'ended'
+type BtTest = 'standby' | 'pending' | 'active' | 'lost' | 'blocked' | 'ended'
 let btTest: BtTest | null = null
 let btStartedAt = 0
 let btTimer: ReturnType<typeof setInterval> | null = null
@@ -553,13 +554,14 @@ function finishBtTest(result: 'lost' | 'blocked' | 'ended', notify = false) {
 
 function testUpdate(event: string) {
   if (closingHud || chatSocket) return
-  if (event === 'pending' && !btTest) {
+  if ((event === 'pending' || event === 'standby') && !btTest) {
     const ready = launchPending && !st.list && st.phase === 'idle'
     cancelLaunchStart()
-    btTest = 'pending'
+    btTest = event
     st.turns = []
     st.live = null
     st.top = 0
+    if (event === 'standby') return render()
     if (!ready) return finishBtTest('ended', true)
     btDeadline = setTimeout(() => finishBtTest('blocked', true), 75_000)
   } else if (event === 'active' && btTest === 'pending') {

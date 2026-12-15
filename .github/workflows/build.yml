@@ -63,13 +63,19 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon testDebugUnitTest assembleDebug
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug assembleBtCheck
           mkdir -p ../artifacts
           cp app/build/outputs/apk/debug/app-debug.apk ../artifacts/g2-relay-0.6.0-en.apk
+          cp app/build/outputs/apk/btCheck/*.apk ../artifacts/g2-relay-bt-test-0.6.0.apk
       - uses: actions/upload-artifact@v4
         with:
           name: g2-relay-android-en
-          path: artifacts/*.apk
+          path: artifacts/g2-relay-0.6.0-en.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g2-relay-bt-test
+          path: artifacts/g2-relay-bt-test-0.6.0.apk
           if-no-files-found: error
   plugin:
     runs-on: ubuntu-latest

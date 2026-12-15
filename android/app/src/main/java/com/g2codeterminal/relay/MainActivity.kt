@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -29,10 +30,17 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var battery: Button
     private var check: PhoneCheck? = null
+    private val checkOnly get() = packageName.endsWith(".btcheck")
+    private var localServer: Broker? = null
+    private lateinit var testButton: Button
     private val onStatus: () -> Unit = { render() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (checkOnly) {
+            buildCheckScreen()
+            return
+        }
         startForegroundService(Intent(this, RelayService::class.java))
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
@@ -78,13 +86,68 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        if (checkOnly) {
+            if (Build.VERSION.SDK_INT < 31) {
+                statusText.text = "This check requires Android 12 or later."
+                return
+            }
+            statusText.text = "Connecting…"
+            testButton.isEnabled = false
+            lateinit var server: Broker
+            server = Broker(BROKER_PORT, getSystemService(AudioManager::class.java)) { ready, headset ->
+                runOnUiThread {
+                    if (localServer !== server) return@runOnUiThread
+                    testButton.isEnabled = ready
+                    statusText.text = when {
+                        !ready -> "Port 8777 unavailable. Tap Exit in the original G2 Relay, then reopen this app."
+                        headset == true -> "One Bluetooth headset input found. No recording started."
+                        headset == false -> "No unique headset input found. No recording started."
+                        else -> "Ready for a local check"
+                    }
+                }
+            }
+            localServer = server
+            server.start()
+            return
+        }
         Relay.listeners += onStatus
         render()
     }
 
+    // The side-by-side build deliberately opens no Gecko session, does not
+    // start a service and only owns the loopback port while visible.
+    private fun buildCheckScreen() {
+        val pad = (24 * resources.displayMetrics.density).toInt()
+        statusText = TextView(this).apply { textSize = 16f }
+        testButton = button("BT test") { offerCheck() }
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(pad, pad, pad, pad)
+            addView(TextView(this@MainActivity).apply {
+                text = "Bluetooth microphone"
+                textSize = 24f
+                setTextColor(0xff18271f.toInt())
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "For detection only, open My Relay on the glasses. No microphone permission is needed.\n\n" +
+                    "For a live check, exit My Relay, tap BT test, then reopen My Relay when prompted. " +
+                    "Keep this screen visible.\n\nExit here before reopening your usual companion."
+                textSize = 16f
+                setPadding(0, pad, 0, pad)
+            })
+            addView(statusText)
+            addView(LinearLayout(this@MainActivity).apply {
+                setPadding(0, pad, 0, 0)
+                addView(testButton)
+                addView(button("Exit") { finishAndRemoveTask() })
+            })
+        })
+    }
+
     private fun offerCheck() {
         if (Build.VERSION.SDK_INT < 31) return
-        if (Relay.status.glasses) {
+        if (!checkOnly && Relay.status.glasses) {
             Toast.makeText(this, "Exit My Relay on the glasses before starting a check.", Toast.LENGTH_LONG).show()
             return
         }
@@ -121,6 +184,12 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
+        if (checkOnly) {
+            val server = localServer
+            localServer = null
+            if (server != null) Thread { runCatching { server.stop(500) } }.start()
+            return
+        }
         Relay.listeners -= onStatus
         // The page must keep dictating with the Even app in front or the screen
         // locked; reassert after GeckoView has handled losing its window.
@@ -129,7 +198,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        view.releaseSession()
+        if (::view.isInitialized) view.releaseSession()
         super.onDestroy()
     }
 

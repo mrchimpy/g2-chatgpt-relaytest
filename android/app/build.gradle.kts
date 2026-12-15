@@ -11,12 +11,22 @@ android {
 
     defaultConfig {
         applicationId = "com.g2codeterminal.relay"
+        manifestPlaceholders["relayLabel"] = "G2 Relay"
         minSdk = 26
         targetSdk = 36
         versionCode = 21
         versionName = "0.6.0"
         // The test phone (Galaxy Z Fold5) is arm64; GeckoView ships every ABI.
         ndk { abiFilters += "arm64-v8a" }
+    }
+
+    // Keep the signed-in companion installed even when CI's debug key rotates.
+    buildTypes {
+        create("btCheck") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".btcheck"
+            manifestPlaceholders["relayLabel"] = "G2 Relay BT Test"
+        }
     }
 
     compileOptions {
