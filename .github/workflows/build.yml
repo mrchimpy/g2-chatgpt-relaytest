@@ -1,0 +1,93 @@
+name: Build G2 Relay
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'plugin/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      even_package_id:
+        description: Existing personal Even Hub package ID (optional)
+        required: false
+        type: string
+      even_app_name:
+        description: Existing Even Hub display name (optional)
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK
+        run: |
+          sdkmanager --list
+          sdkmanager 'platforms;android-37.2'
+      - name: Configure optional persistent signing key
+        env:
+          DEBUG_KEY_B64: ${{ secrets.G2_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$DEBUG_KEY_B64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$DEBUG_KEY_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            chmod 600 "$HOME/.android/debug.keystore"
+          fi
+      - name: Build APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+          mkdir -p ../artifacts
+          cp app/build/outputs/apk/debug/app-debug.apk ../artifacts/g2-relay-0.5.2-en.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g2-relay-android-en
+          path: artifacts/*.apk
+          if-no-files-found: error
+  plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      EVEN_PACKAGE_ID: ${{ inputs.even_package_id || vars.EVEN_PACKAGE_ID }}
+      EVEN_APP_NAME: ${{ inputs.even_app_name || vars.EVEN_APP_NAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+      - name: Install dependencies and check types
+        working-directory: plugin
+        run: |
+          npm ci
+          npm run build
+      - name: Package for existing beta
+        if: env.EVEN_PACKAGE_ID != ''
+        working-directory: plugin
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const p = JSON.parse(fs.readFileSync('app.json', 'utf8'));
+          const id = process.env.EVEN_PACKAGE_ID;
+          if (!/^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(id) || id === p.package_id) throw new Error('Provide your own valid Even Hub package ID');
+          p.package_id = id;
+          if (process.env.EVEN_APP_NAME) p.name = process.env.EVEN_APP_NAME;
+          fs.writeFileSync('app.json', JSON.stringify(p, null, 2) + '\n');
+          JS
+          npx --no-install evenhub pack app.json dist -o chatrelay.ehpk
+      - uses: actions/upload-artifact@v4
+        if: env.EVEN_PACKAGE_ID != ''
+        with:
+          name: g2-relay-evenhub-en
+          path: plugin/chatrelay.ehpk
+          if-no-files-found: error
