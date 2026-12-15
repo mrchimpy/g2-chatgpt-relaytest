@@ -43,7 +43,7 @@ adb -s "YOUR_DEVICE_SERIAL" logcat -v time -T 1 G2RelayMic:I '*:S' | tee /sdcard
 
 The dedicated tag contains route types, eligibility, timing and stop reasons. Avoid sharing unfiltered relay logs because those can include conversation history. The companion uses the selected SCO or LE headset for the local meter only. It checks the communication device, actual input routes, recording configuration and active microphones before and after each read. Unknown or changing routes abort the check. A launch ID distinguishes retries and grants no recording permissions. Only the phone's Start button can start the check. A test socket can only end its own check.
 
-Run `npm test` and `npm run build` under `plugin/`. Run `./gradlew testDebugUnitTest testBtCheckUnitTest assembleDebug assembleBtCheck` under `android/`. Simulated routes, gesture tests and successful builds cannot establish how a particular handset routes Bluetooth or how well the earbuds reject competing voices.
+Run `npm test` and `npm run build` under `plugin/`. Run `./gradlew testDebugUnitTest assembleDebug assembleBtCheck` under `android/`. Simulated routes, gesture tests and successful builds cannot establish how a particular handset routes Bluetooth or how well the earbuds reject competing voices.
 
 ## GitHub Actions
 
