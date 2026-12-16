@@ -2,7 +2,7 @@
 
 Reported: 2026-12-15
 
-All six reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** with plugin 0.6.2. Local browser fixtures reproduced failure modes described below. The exact triggers on the glasses still need field confirmation. Scrolling and reading position (2 and 3) are unchanged. Bug 6 is a newly reported thread synchronization issue; applicability of the trial to it is unverified.
+All seven reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** with plugin 0.6.2. Local browser fixtures reproduced failure modes described below. The exact triggers on the glasses still need field confirmation. Scrolling and reading position (2 and 3) are unchanged. Bug 6 is a newly reported thread synchronization issue, and bug 7 is a newly reported dictation failure with a suspected Bluetooth routing association; applicability of the trial to either is unverified.
 
 ## 1. Response completion state desynchronization
 
@@ -81,8 +81,27 @@ All six reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** with
 - Extend browser regression fixtures (existing history/navigation coverage in `android/tests/sidebar.test.cjs` and turn lifecycle coverage in `android/tests/turns.test.cjs`) for consecutive turns, delayed message rendering, deferred history, and refresh/reconnect reconciliation as appropriate. Validate the plugin-side result in field testing; browser fixtures alone cannot establish HUD behavior.
 - Acceptance: Within the intended history window, repeated follow-on turns appear in the correct thread in order and match browser-visible messages after completion. Refresh/reconnect converges to the current thread without duplicate turns, stale snapshot rollback, unintended resends, or premature interruption of generation. Confirm on-device across repeated attempts before closing the report.
 
+## 7. Dictation failure following possible Bluetooth audio input conflict
+
+- Status: Open; user-reported 2026-12-15, not independently reproduced.
+- Priority: High (proposed because dictation is a primary input method).
+- Frequency: Unknown; no reliable reproduction sequence or measured rate.
+- Observed: Dictation on ChatGPT Relay stopped working. The reporter suspects that two Bluetooth audio input devices had been connected simultaneously at one point. The exact failure stage, error message (if any), device identities, active microphone route, and whether both devices were connected at the time of failure are not established.
+- Expected: Dictation works with a supported selected input and recovers gracefully from audio device connection, disconnection, or route changes. If audio capture or transcription fails, return to a retryable state with actionable feedback rather than remaining stuck or submitting an empty prompt.
+- Version/environment: Exact installed companion/plugin versions and audio configuration are unconfirmed. No claim that Android 0.6.3 fixes or causes this report.
+- Suspected cause: Android audio routing or a stale recording session after a Bluetooth input change is a hypothesis, not a confirmed cause. Simultaneous connection alone does not establish a conflict. No recovery workaround has been verified.
+
+### Investigation and proposed validation
+
+- Determine which input source was selected and whether the failure occurs during capture initialization, PCM delivery, recording finalization, transcription, or transcript submission. Compare the selected input with the actual routed recording device where observable.
+- Test G2 microphone, each Bluetooth input individually, and both Bluetooth devices connected. Test switching or disconnecting the active input before, during, and between recordings; repeat after a relay restart. These are proposed test cases, not observed reproduction steps.
+- Check handling of audio route changes, input initialization failures, missing/zero PCM, recording cleanup, microphone reacquisition, and bounded transcription timeouts. Avoid changing input routes unexpectedly during a valid recording; prevent duplicate sends.
+- Capture sanitized build versions, device types, route transitions, capture byte counts, error codes, and lifecycle timestamps. Avoid recording raw audio, transcript content, credentials, or unique device identifiers.
+- Potential relationship to bug 5: both may involve audio capture or transcription lifecycle recovery, but no shared cause has been demonstrated. In particular, the reporter did not state that this incident displayed the `Transcribing` state or followed silence.
+- Acceptance: Normal speech transcribes with each supported source; a route change either preserves a valid recording or fails cleanly and permits another attempt. With two devices connected, the selected input remains usable or the user receives a clear recoverable error. Confirm on-device before closing.
+
 ## Cross-cutting investigation
 
-Bugs 1 and 4 may share a response-lifecycle defect; this is a hypothesis, not a verified root cause. Bugs 2 and 3 concern rendering and navigation state. Bug 5 concerns the recording-to-transcription lifecycle; its relationship to other busy-state defects is unverified. Bug 6 concerns missing follow-on messages and may intersect with history delivery and the response lifecycle, but no shared cause with bugs 1 or 4 has been verified. Keep all six reports distinct until evidence supports consolidation.
+Bugs 1 and 4 may share a response-lifecycle defect; this is a hypothesis, not a verified root cause. Bugs 2 and 3 concern rendering and navigation state. Bug 5 concerns the recording-to-transcription lifecycle; its relationship to other busy-state defects is unverified. Bug 6 concerns missing follow-on messages and may intersect with history delivery and the response lifecycle, but no shared cause with bugs 1 or 4 has been verified. Bug 7 may intersect with bug 5 at the audio capture/transcription lifecycle, but the relationship is unverified. Keep all seven reports distinct until evidence supports consolidation.
 
 For intermittent reports, capture sanitized timestamps, state transitions, relevant version identifiers, and whether response completion and history refresh were observed. Avoid logging conversation text or credentials. Record successful as well as failing attempts; exact reproduction steps and frequency remain to be established.
