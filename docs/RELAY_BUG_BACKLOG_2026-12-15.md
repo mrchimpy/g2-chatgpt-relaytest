@@ -40,8 +40,17 @@ Status: Open; user-reported observations, not independently reproduced. Prioriti
 - Investigation: Trace response lifecycle and stale-state recovery across page, companion and glasses plugin.
 - Acceptance: A genuinely finished or failed turn can release a stale busy state and allow a new turn in the existing conversation without duplicate sends; verify across repeated turns and recovery scenarios.
 
+## 5. Silence causes transcription to stall
+
+- Priority: High
+- Frequency: Not yet established; reported trigger is recording more than approximately one second of silence.
+- Observed: After recording more than approximately one second of silence, RelayGPT gets stuck in the `Transcribing` state and does not progress normally.
+- Expected: Silent recordings should terminate cleanly with a no-speech indication or return to idle. Recordings containing speech and natural pauses should transcribe normally. A failed transcription should release the busy state and allow another attempt.
+- Investigation: Check silence detection, audio finalization, empty transcription results, timeout handling and state transitions between recording, transcription and idle. Test both the G2 microphone and Bluetooth audio input; affected input sources and root cause are unverified.
+- Acceptance: Test silence-only recordings and speech with pauses around and above one second. The relay must either produce a valid transcript or recover to idle with actionable feedback, without an indefinite transcription state or unintended empty submissions.
+
 ## Cross-cutting investigation
 
-Bugs 1 and 4 may share a response-lifecycle defect; this is a hypothesis, not a verified root cause. Bugs 2 and 3 concern rendering and navigation state. Keep all four reports distinct until evidence supports consolidation.
+Bugs 1 and 4 may share a response-lifecycle defect; this is a hypothesis, not a verified root cause. Bugs 2 and 3 concern rendering and navigation state. Bug 5 concerns the recording-to-transcription lifecycle; its relationship to other busy-state defects is unverified. Keep all five reports distinct until evidence supports consolidation.
 
 For intermittent reports, capture sanitized timestamps, state transitions, relevant version identifiers, and whether response completion and history refresh were observed. Avoid logging conversation text or credentials. Record successful as well as failing attempts; exact reproduction steps and frequency remain to be established.
