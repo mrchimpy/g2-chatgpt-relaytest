@@ -1,6 +1,8 @@
 # English fork build and install
 
-## Live Bluetooth dictation in 0.6.1
+## Hold to talk with plugin 0.6.2 and Android 0.6.1
+
+If you already use G2 Relay Live 0.6.1, update only the Even Hub plugin. Keep your Android installation, signed-in browser session and Bluetooth pairing. The Android 0.6.1 pairing prompt describes the old automatic start. With plugin 0.6.2, opening My Relay prepares a fresh chat and leaves both microphones off.
 
 The standard companion and the separate **G2 Relay Live** build support Bluetooth input for My Relay on Android 12 and later. The wake phrase and app launch stay with Even. The relay only asks Android for a communication route after the plugin has opened and a dictation turn starts. It clears its request and exits communication mode when the turn ends. Other audio, especially music, can be interrupted or change quality during a headset turn.
 
@@ -8,17 +10,20 @@ The standard companion and the separate **G2 Relay Live** build support Bluetoot
 
 1. Keep the signed-in G2 Relay installed. Exit the glasses plugin, tap **Exit** in the normal companion and close G2 Relay BT Test. Only one app can use the loopback port 8777.
 2. Install the **g2-relay-live** APK from Actions. Its package ends in `.btlive` and has separate browser storage. Sign in to ChatGPT in this app, tap the page once to enable Web Audio and wait for the page connection. Allow notifications to see the service status.
-3. Update your existing Even Hub beta to plugin 0.6.1. No changes to system voice commands or Even's audio settings are needed.
-4. With the glasses plugin closed, tap **BT off** on the phone, choose **Enable** and allow microphone access while using the app. Open My Relay within 90 seconds. This pairs the next compatible local plugin and starts a real dictation. Double-tap to cancel if you only want to pair. Check for **BT on** on the phone. Tap that button to disable Bluetooth and forget the pairing.
+3. Update your existing Even Hub beta to plugin 0.6.2. No changes to system voice commands or Even's audio settings are needed.
+4. With the glasses plugin closed, tap **BT off** on the phone, choose **Enable** and allow microphone access while using the app. Open My Relay within 90 seconds. This pairs the next compatible local plugin without starting a dictation. Check for **BT on** on the phone. Tap that button to disable Bluetooth and forget the pairing.
 5. The companion remembers the paired public key and can enable its microphone service while visible. The service can then support turns with the phone locked. Reopen the phone app after a system restart or process kill and confirm **BT on**. If pairing fails or the plugin storage is cleared, disable and pair again. Only pair when you control the phone and the next local launch.
 
 ### Recording behavior
 
 - The plugin signs a fresh challenge with a per-install key from its own storage. The companion checks the signature against the pinned public key. An unpaired client cannot start Android recording. This protects the new microphone path. The existing general chat and debug endpoints still use the original local protocol.
 - With one eligible SCO or LE headset at launch, the paired plugin uses that input on the first and subsequent turns. Without an eligible headset, with BT disabled or with a legacy companion, it uses the G2. Exit and relaunch to reconsider the source.
-- Wait for **Recording over BT** or **Recording over G2**. Both support six seconds of quiet after speech on automatic launch, tap to submit, double-tap to cancel and hold/release follow-ups. A Bluetooth setup failure or lost connection cancels the turn. Reopen My Relay to select again.
-- Verified 16 kHz mono PCM streams into the existing browser dictation session. The plugin receives 20 ms sound levels for silence detection. Cancelling requests cancellation at the page and skips the send command. Audio already delivered to the browser cannot be recalled. Android can briefly switch to an internal mic before route loss is detected.
-- After pairing, test one quiet-room prompt, a follow-up, a cancellation, a headset disconnect and a locked-screen launch. Then relaunch without earbuds to verify G2 fallback. Use the targeted log command below with filename `G2Relay-mic-0.6.1.txt`. A live submission log records the stop command to the browser. Confirm the actual transcript and reply on the HUD.
+- On each launch the plugin waits for live history, reuses a blank chat or requests a new one. Wait for **Hold: talk** before pressing. If the new chat cannot be confirmed, choose **New chat** from the menu to retry. Follow-ups stay in the current conversation. Choose **Chat history** to resume an older one.
+- Hold until **Recording over BT** or **Recording over G2** appears, speak and release to submit. A pause of any length within the hold limit leaves the recording running. The previous six-second countdown and automatic submission are disabled. The detector is preserved in `plugin/src/silence-detector.ts` for offline tests and excluded from the live bundle.
+- Double-tap while recording to cancel. When idle, double-tap for the menu and tap to select. A single tap in the chat does nothing. **Exit** stays first and closes immediately.
+- Releasing before the input is ready or below the 800 ms minimum cancels the turn. At 60 seconds from the start of the hold the plugin cancels the recording, even if the release event is lost. A Bluetooth setup failure or lost connection also cancels the turn. Reopen My Relay to select the source again.
+- Verified 16 kHz mono PCM streams into the existing browser dictation session. Cancelling requests cancellation at the page and skips the send command. Audio already delivered to the browser cannot be recalled. Android can briefly switch to an internal mic before route loss is detected.
+- After pairing, confirm an idle launch. Hold, speak, pause for eight seconds and continue before releasing. Check for one reply. Test a follow-up, a cancellation, a headset disconnect and a locked-screen launch. Then relaunch without earbuds to verify G2 fallback. Use the targeted log command below with filename `G2Relay-mic-0.6.2.txt`. A live submission log records the stop command to the browser. Confirm the actual transcript and reply on the HUD.
 - To return to the old setup, tap **Exit** in Live, then start the original companion. The updated plugin retains G2 dictation with 0.5.3.
 
 ## Bluetooth check in 0.6.0.1
@@ -31,7 +36,7 @@ If replacing a test APK signed with a different certificate, uninstall only **G2
 
 Use the **g2-relay-bt-test** artifact to install **G2 Relay BT Test** alongside the signed-in app. Its application ID ends in `.btcheck`. It opens no browser and has no foreground service. Each app needs the same loopback port, so run one at a time.
 
-1. Use plugin 0.6.0 or 0.6.1 and install the separate test APK. Keep the existing companion installed.
+1. Use plugin 0.6.0, 0.6.1 or 0.6.2 and install the separate test APK. Keep the existing companion installed.
 2. Exit the plugin on the glasses. In the original Android companion, tap **Exit**. Open **G2 Relay BT Test**. If it reports a port conflict, exit both apps, then reopen only the test app.
 3. **Detection without recording** — With the test app visible, launch My Relay directly. The phone reports whether it sees a single eligible headset. The glasses display `Ready`. No microphone permission is needed. Double-tap and choose Exit, change the headset connection, then relaunch to compare.
 4. For the optional live check, follow the steps below, using **BT test** in the test app. Keep the test app visible. It needs no ChatGPT login.
@@ -70,7 +75,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.6.1 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.6.2 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
 
 ## Local build
 
@@ -102,6 +107,8 @@ For the device check, close ChatGPT's sidebar inside the Android relay, open Cha
 Before building the APK, CI runs `android/tests/sidebar.test.cjs` against its host Chrome browser using Playwright. These are local DOM fixtures with stubbed microphone/reply hooks; they never access a ChatGPT account. Playwright is installed in the runner's temporary directory and is not an Android dependency. To run the same tests locally, make Playwright available to Node, set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` if using a system browser, and run `node --test android/tests/sidebar.test.cjs`.
 
 ## Automatic first recording (plugin 0.5.5)
+
+**Version history.** The 0.5.5 through 0.5.10 notes below describe earlier builds. Plugin 0.6.2 preserves fresh conversations and replaces automatic recording and silence submission with hold-to-talk.
 
 Opening the plugin now starts one recording after the HUD is created, the Android page connects, and the current conversation has synchronized. Wait for the Listening indicator before speaking. The initial hint is `Tap: send · 2 taps: cancel`. A single tap finishes dictation and submits through the existing browser flow; a double tap cancels. After that first recording, use the existing hold-to-talk/release-to-submit controls for additional turns.
 

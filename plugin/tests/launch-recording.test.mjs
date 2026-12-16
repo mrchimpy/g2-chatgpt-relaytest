@@ -185,18 +185,19 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
   const receive = async message => { currentSocket().receive(message); await flush() }
   const gesture = async type => { eventHandler({ sysEvent: { eventType: type } }); await flush() }
   const select = async index => { eventHandler({ listEvent: { currentSelectItemIndex: index } }); await flush() }
-  const ready = async ({ listening = true, history = HISTORY } = {}) => {
+  const ready = async ({ history = HISTORY } = {}) => {
     await open()
     await receive({ t: 'peer', page: true, glasses: true })
     const previousNewChats = messages.filter(message => message.t === 'new-chat').length
     await receive(history)
     if (messages.filter(message => message.t === 'new-chat').length > previousNewChats) await receive(FRESH_HISTORY)
-    if (listening) await receive({ t: 'status', s: 'listening' })
   }
   return {
     events, microphones, frames, shutdowns, sockets, display,
     sent: type => messages.filter(message => message.t === type),
     open, receive, gesture, select, ready, advance,
+    suspendTimers(ms) { now += ms },
+    async textGesture(type) { eventHandler({ textEvent: { eventType: type } }); await flush() },
     deferMicrophoneStart() { deferNextStart = true },
     async releaseMicrophoneStart() { releaseStart(true); await flush() },
     async disconnect() { currentSocket().close(); await flush() },
@@ -215,326 +216,6 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
   }
 }
 
-test('launch waits for the live conversation instead of recording against cached history', async t => {
-  const f = await fixture(t, { cache: { chat: 'stale-chat', title: 'Cached chat', turns: [{ user: 'Cached question', reply: 'Cached answer', done: true }] } })
-  assert.deepEqual(f.events, ['startup-page'])
-  await f.open()
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  await f.advance(500)
-  assert.equal(f.sent('start').length, 0)
-  assert.equal(f.microphones.length, 0)
-  assert.equal(f.sent('get-history').length, 1)
-
-  await f.receive(HISTORY)
-  assert.deepEqual(f.sent('new-chat'), [{ t: 'new-chat' }])
-  assert.equal(f.sent('start').length, 0)
-  assert.equal(f.microphones.length, 0)
-  // Duplicate synchronization and unacknowledged blank histories must not
-  // start recording while navigation is still settling.
-  await f.receive(HISTORY)
-  await f.receive({ ...FRESH_HISTORY, why: 'asked' })
-  assert.equal(f.sent('new-chat').length, 1)
-  assert.equal(f.sent('start').length, 0)
-  await f.receive(FRESH_HISTORY)
-  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: null }])
-  assert.deepEqual(f.microphones, [{ enabled: true, source: 0 }])
-  assert.ok(f.events.indexOf('startup-page') < f.events.indexOf('microphone-on'))
-  await f.advance(250)
-  assert.equal(f.display.get('hint'), 'Tap: send · 2 taps: cancel')
-})
-
-test('live history arriving before the page peer still starts once, including a new chat', async t => {
-  const f = await fixture(t)
-  await f.open()
-  await f.receive({ ...HISTORY, chat: null })
-  assert.equal(f.sent('start').length, 0)
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  await f.receive({ ...HISTORY, chat: null })
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: null }])
-  assert.equal(f.microphones.filter(call => call.enabled).length, 1)
-})
-
-test('a failed startup-page creation cannot trigger automatic microphone capture', async t => {
-  const f = await fixture(t, { startupResult: 1 })
-  await f.ready()
-  assert.equal(f.sent('start').length, 0)
-  assert.equal(f.microphones.length, 0)
-})
-
-test('launch hold and release cannot steal or terminate the initial recording', async t => {
-  const f = await fixture(t)
-  await f.open()
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  await f.gesture(GESTURE.hold)
-  await f.advance(1000)
-  await f.gesture(GESTURE.release)
-  assert.equal(f.sent('start').length, 0)
-  assert.equal(f.sent('stop').length, 0)
-
-  await f.receive(HISTORY)
-  await f.gesture(GESTURE.hold)
-  await f.gesture(GESTURE.release)
-  assert.equal(f.sent('start').length, 0)
-  await f.receive(FRESH_HISTORY)
-  await f.gesture(GESTURE.hold)
-  await f.gesture(GESTURE.release)
-  await f.receive({ t: 'status', s: 'listening' })
-  await f.advance(1000)
-  await f.gesture(GESTURE.hold)
-  await f.gesture(GESTURE.release)
-  assert.equal(f.sent('start').length, 1)
-  assert.equal(f.sent('stop').length, 0)
-  assert.equal(f.sent('cancel').length, 0)
-  assert.equal(f.microphones.filter(call => !call.enabled).length, 0)
-})
-
-for (const listening of [false, true]) {
-  test(`single tap submits the automatic turn while ${listening ? 'listening' : 'preparing dictation'}`, async t => {
-    const f = await fixture(t)
-    await f.ready({ listening })
-    await f.audio()
-    await f.advance(1000)
-    await f.gesture(GESTURE.tap)
-    assert.equal(f.sent('stop').length, 1)
-    assert.equal(f.sent('stop')[0].frames, 1)
-    assert.equal(f.sent('stop')[0].talkMs, 1000)
-    assert.deepEqual(f.frames, [[1, 0, 2, 0]])
-    assert.equal(f.sent('cancel').length, 0)
-    assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
-    await f.gesture(GESTURE.release)
-    assert.equal(f.sent('stop').length, 1, 'a later release must not send a second stop')
-  })
-}
-
-test('double tap cancels automatic recording without submitting or rearming on history updates', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await f.advance(1000)
-  await f.gesture(GESTURE.double)
-  assert.equal(f.sent('cancel').length, 1)
-  assert.equal(f.sent('stop').length, 0)
-  assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
-  assert.equal(f.menuOpen(), false)
-  await f.receive(HISTORY)
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  await f.gesture(GESTURE.foregroundEnter)
-  await f.gesture(GESTURE.foregroundExit)
-  assert.equal(f.sent('start').length, 1)
-})
-
-for (const finish of ['cancel', 'reply']) {
-  test(`subsequent hold/release works after the initial ${finish === 'cancel' ? 'cancellation' : 'reply'}`, async t => {
-    const f = await fixture(t)
-    await f.ready()
-    await f.advance(1000)
-    if (finish === 'cancel') await f.gesture(GESTURE.double)
-    else {
-      await f.gesture(GESTURE.tap)
-      await f.receive({ t: 'transcript', text: 'Fixture question' })
-      await f.receive({ t: 'reply', n: 1, text: 'Fixture answer', done: true, chat: 'live-chat' })
-    }
-    await f.receive(finish === 'cancel' ? FRESH_HISTORY : HISTORY)
-    const earlierStops = f.sent('stop').length
-    await f.gesture(GESTURE.hold)
-    await f.receive({ t: 'status', s: 'listening' })
-    await f.advance(1000)
-    assert.equal(f.display.get('hint'), 'Release: send · 2 taps: cancel')
-    await f.gesture(GESTURE.release)
-    assert.deepEqual(f.sent('start'), [{ t: 'start', chat: null }, { t: 'start', chat: finish === 'cancel' ? null : 'live-chat' }])
-    assert.equal(f.sent('new-chat').length, 1, 'follow-up must not navigate')
-    assert.equal(f.sent('stop').length, earlierStops + 1)
-    assert.equal(f.microphones.filter(call => call.enabled).length, 2)
-  })
-}
-
-test('cancel, menu, and Exit during launch prevent a late automatic recording', async t => {
-  const f = await fixture(t)
-  await f.open()
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  await f.gesture(GESTURE.double) // cancel the pending launch recording
-  await f.receive(HISTORY)
-  assert.equal(f.sent('start').length, 0)
-  await f.gesture(GESTURE.double) // open the ordinary menu
-  assert.equal(f.menuOpen(), true)
-  await f.receive(HISTORY)
-  await f.select(0) // Exit remains the first/default item
-  assert.deepEqual(f.shutdowns, [0])
-  await f.receive(HISTORY)
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  assert.equal(f.sent('start').length, 0)
-  assert.equal(f.microphones.length, 0)
-})
-
-test('browsing the conversation before readiness cancels the pending launch recording', async t => {
-  const f = await fixture(t)
-  await f.open()
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  await f.gesture(GESTURE.up)
-  await f.receive(HISTORY)
-  assert.equal(f.sent('start').length, 0)
-  assert.equal(f.microphones.length, 0)
-})
-
-test('a reconnect does not turn a pending launch into an unexpected recording', async t => {
-  const f = await fixture(t)
-  await f.open()
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  await f.disconnect()
-  await f.advance(1000)
-  assert.equal(f.sockets.length, 2)
-  await f.ready()
-  assert.equal(f.sent('start').length, 0)
-  assert.equal(f.microphones.length, 0)
-})
-
-test('losing the browser during automatic recording stops capture and does not restart it', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await f.receive({ t: 'peer', page: false, glasses: true })
-  assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  await f.receive(HISTORY)
-  assert.equal(f.sent('start').length, 1)
-  assert.equal(f.microphones.filter(call => call.enabled).length, 1)
-})
-
-test('a browser error before initial sync disarms automatic recording', async t => {
-  const f = await fixture(t)
-  await f.open()
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  await f.receive({ t: 'status', s: 'error', error: 'reply still in progress' })
-  await f.receive(HISTORY)
-  assert.equal(f.sent('start').length, 0)
-  assert.equal(f.microphones.filter(call => call.enabled).length, 0)
-})
-
-test('a refused automatic turn is not retried when the browser resynchronizes', async t => {
-  const f = await fixture(t)
-  await f.ready({ listening: false })
-  await f.receive({ t: 'status', s: 'error', error: 'page shows another chat' })
-  await f.receive({ ...HISTORY, why: 'resync', chat: 'other-chat' })
-  await f.receive({ t: 'peer', page: true, glasses: true })
-  assert.equal(f.sent('start').length, 1)
-  assert.equal(f.microphones.filter(call => call.enabled).length, 1)
-})
-
-test('a rejected microphone start is not retried by later history messages', async t => {
-  const f = await fixture(t, { microphoneResult: false })
-  await f.ready({ listening: false })
-  assert.equal(f.sent('cancel').length, 1)
-  await f.receive(HISTORY)
-  assert.equal(f.sent('start').length, 1)
-  assert.equal(f.microphones.filter(call => call.enabled).length, 1)
-})
-
-test('the time limit cancels an unattended launch but still submits a later held turn', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await f.advance(60_600)
-  assert.equal(f.sent('cancel').length, 1)
-  assert.equal(f.sent('stop').length, 0)
-  assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
-
-  await f.gesture(GESTURE.hold)
-  await f.receive({ t: 'status', s: 'listening' })
-  await f.advance(60_600)
-  assert.equal(f.sent('start').length, 2)
-  assert.equal(f.sent('cancel').length, 1)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-for (const interruption of ['browser error', 'page disconnect', 'socket disconnect']) {
-  test(`${interruption} during microphone shutdown cannot submit a stale turn or prevent resync`, async t => {
-    const f = await fixture(t)
-    await f.ready()
-    await f.advance(1000)
-    f.deferMicrophoneStop()
-    await f.gesture(GESTURE.tap)
-    assert.equal(f.sent('stop').length, 0, 'submission waits for microphone shutdown')
-
-    if (interruption === 'browser error') {
-      await f.receive({ t: 'status', s: 'error', error: 'page shows another chat' })
-    } else if (interruption === 'page disconnect') {
-      await f.receive({ t: 'peer', page: false, glasses: true })
-    } else await f.disconnect()
-    await f.releaseMicrophoneStop()
-    assert.equal(f.sent('stop').length, 0)
-
-    if (interruption === 'socket disconnect') {
-      await f.advance(1000)
-      await f.open()
-    }
-    await f.receive({ t: 'peer', page: true, glasses: true })
-    await f.receive({ ...HISTORY, why: 'resync', chat: 'resynced-chat' })
-    await f.advance(250)
-    assert.equal(f.sent('start').length, 1, 'recovery must not rearm auto-recording')
-    assert.doesNotMatch(f.display.get('status'), /Finishing dictation|Processing|Preparing dictation/)
-    // A fresh sync must restore an idle, manually usable conversation.
-    await f.gesture(GESTURE.hold)
-    assert.deepEqual(f.sent('start').at(-1), { t: 'start', chat: 'resynced-chat' })
-    assert.equal(f.sent('start').length, 2)
-  })
-}
-
-test('reopening the HUD after a submitted turn requests a fresh conversation, not the prior thread', async t => {
-  const first = await fixture(t)
-  await first.ready({ history: { ...FRESH_HISTORY, why: 'asked' } })
-  assert.equal(first.sent('new-chat').length, 0)
-  await first.advance(1000)
-  await first.gesture(GESTURE.tap)
-  await first.receive({ t: 'transcript', text: 'First launch' })
-  await first.receive({ t: 'reply', text: 'First response', done: true, chat: 'prior-thread' })
-  await first.gesture(GESTURE.double)
-  await first.select(0)
-  assert.deepEqual(first.shutdowns, [0])
-
-  const reopened = await fixture(t, { cache: { chat: 'prior-thread', title: 'Previous thread', turns: [{ user: 'First launch', reply: 'First response', done: true }] } })
-  await reopened.open()
-  await reopened.receive({ t: 'peer', page: true, glasses: true })
-  await reopened.receive({ ...HISTORY, chat: 'prior-thread', turns: [{ user: 'First launch', reply: 'First response', done: true }] })
-  assert.equal(reopened.sent('new-chat').length, 1)
-  assert.equal(reopened.sent('start').length, 0)
-  await reopened.receive(FRESH_HISTORY)
-  assert.deepEqual(reopened.sent('start'), [{ t: 'start', chat: null }])
-  await reopened.receive(FRESH_HISTORY)
-  assert.equal(reopened.sent('start').length, 1)
-})
-
-test('a blank live new-chat page starts recording without an unnecessary sidebar navigation', async t => {
-  const f = await fixture(t)
-  await f.ready({ history: { ...FRESH_HISTORY, why: 'asked' } })
-  assert.equal(f.sent('new-chat').length, 0)
-  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: null }])
-})
-
-for (const failure of ['timeout', 'browser error', 'invalid acknowledgement', 'cancel', 'disconnect']) {
-  test(`new-chat ${failure} never automatically falls back to the previous thread`, async t => {
-    const f = await fixture(t)
-    await f.open()
-    await f.receive({ t: 'peer', page: true, glasses: true })
-    await f.receive(HISTORY)
-    assert.equal(f.sent('new-chat').length, 1)
-    if (failure === 'timeout') await f.advance(20_100)
-    else if (failure === 'browser error') await f.receive({ t: 'status', s: 'error', error: 'new chat button not found' })
-    else if (failure === 'invalid acknowledgement') await f.receive({ ...HISTORY, why: 'new-chat' })
-    else if (failure === 'cancel') await f.gesture(GESTURE.double)
-    else {
-      await f.disconnect()
-      await f.advance(1000)
-      await f.open()
-      await f.receive({ t: 'peer', page: true, glasses: true })
-    }
-    await f.receive(HISTORY)
-    await f.receive(FRESH_HISTORY)
-    await f.advance(250)
-    assert.equal(f.sent('new-chat').length, 1)
-    assert.equal(f.sent('start').length, 0)
-    assert.equal(f.microphones.filter(call => call.enabled).length, 0)
-  })
-}
-
- 
 // Synthetic, deterministic PCM only; no microphone, account or network access.
 // A sinusoid exercises the actual signed little-endian sample decoder.
 function pcmWindow(amplitude, ms = 100, dc = 0) {
@@ -552,315 +233,6 @@ async function feed(f, amplitude, ms, dc = 0) {
     left -= chunk
   }
 }
-
-test('continuous quiet before speech, including microphone DC offset, never auto-submits', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 0, 6500, 1200)
-  await feed(f, 50, 6500)
-  assert.equal(f.sent('stop').length, 0)
-  assert.equal(f.sent('cancel').length, 0)
-  assert.doesNotMatch(f.display.get('status'), /Auto-send/)
-})
-
-test('launch auto-submits once after six seconds of actual quiet PCM, not five', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 50, 500)
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5000)
-  assert.equal(f.sent('stop').length, 0)
-  assert.match(f.display.get('status'), /Auto-send in [12]s/)
-  await feed(f, 50, 980)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 20)
-  assert.equal(f.sent('stop').length, 1)
-  assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
-  await feed(f, 50, 1000)
-  await f.gesture(GESTURE.tap)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('speaking again resets the full six-second interval', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3000, 400)
-  await feed(f, 50, 5000)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 3000, 300)
-  await feed(f, 50, 5900)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 100)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('a short isolated impulse does not arm submission', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 5000, 60)
-  await feed(f, 0, 6500)
-  assert.equal(f.sent('stop').length, 0)
-})
-
-test('adaptive quiet floor handles steady modest background audio', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 150, 2500)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 4500, 400)
-  await feed(f, 150, 6000)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('a frame gap cannot substitute for quiet audio and resets the countdown', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 300)
-  await feed(f, 50, 3000)
-  await f.advance(7000)
-  assert.equal(f.sent('stop').length, 0)
-  assert.match(f.display.get('status'), /Audio interrupted/)
-  await feed(f, 50, 5900)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 100)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('malformed and oversized PCM events cannot count as quiet', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5000)
-  await f.audio([0])
-  await f.audio(pcmWindow(0, 6000))
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 5900)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 100)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('a burst of quiet PCM callbacks cannot advance the elapsed silence clock', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  for (let i = 0; i < 60; i++) await f.audio(pcmWindow(50))
-  assert.equal(f.sent('stop').length, 0)
-  await f.advance(6000)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 6000)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('speech while preparing dictation does not arm auto-send before Listening', async t => {
-  const f = await fixture(t)
-  await f.ready({ listening: false })
-  await feed(f, 4000, 400)
-  await f.receive({ t: 'status', s: 'listening' })
-  await feed(f, 0, 6500)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 4000, 400)
-  await feed(f, 0, 6000)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-for (const cancel of [false, true]) {
-  test(`manual ${cancel ? 'double-tap cancellation' : 'single-tap submission'} overrides a running countdown`, async t => {
-    const f = await fixture(t)
-    await f.ready()
-    await feed(f, 3500, 400)
-    await feed(f, 50, 3000)
-    await f.gesture(cancel ? GESTURE.double : GESTURE.tap)
-    await feed(f, 50, 7000)
-    assert.equal(f.sent('stop').length, cancel ? 0 : 1)
-    assert.equal(f.sent('cancel').length, cancel ? 1 : 0)
-    assert.equal(f.microphones.filter(call => !call.enabled).length, 1)
-  })
-}
-
-test('double tap can cancel an automatic stop while microphone shutdown is pending', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5900)
-  f.deferMicrophoneStop()
-  await feed(f, 50, 100)
-  assert.equal(f.sent('stop').length, 0)
-  await f.gesture(GESTURE.double)
-  await f.releaseMicrophoneStop()
-  assert.equal(f.sent('stop').length, 0)
-  assert.equal(f.sent('cancel').length, 1)
-})
-
-test('disconnect during automatic stop does not submit a stale recording', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5900)
-  f.deferMicrophoneStop()
-  await feed(f, 50, 100)
-  await f.disconnect()
-  await f.releaseMicrophoneStop()
-  assert.equal(f.sent('stop').length, 0)
-})
-
-test('subsequent held follow-up ignores six seconds of quiet and submits only on release', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 6000)
-  assert.equal(f.sent('stop').length, 1)
-  await f.receive({ t: 'transcript', text: 'First prompt' })
-  await f.receive({ t: 'reply', text: 'First answer', done: true, chat: 'live-chat' })
-  await f.gesture(GESTURE.hold)
-  await f.receive({ t: 'status', s: 'listening' })
-  await feed(f, 3500, 400)
-  await feed(f, 50, 7500)
-  assert.equal(f.sent('stop').length, 1)
-  assert.doesNotMatch(f.display.get('status'), /Auto-send/)
-  await f.gesture(GESTURE.release)
-  assert.equal(f.sent('stop').length, 2)
-})
-
-test('a brief loud breath pauses but does not reset the six-second countdown', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5000)
-  await feed(f, 4500, 180)
-  assert.equal(f.sent('stop').length, 0)
-  await f.advance(250)
-  assert.match(f.display.get('status'), /Auto-send in [12]s/)
-  await feed(f, 50, 900)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 100)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('resumed speech between -46 and -44 dBFS resets after 200 ms', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5500)
-  // Sine amplitude 260 corresponds to approximately -45 dBFS RMS.
-  await feed(f, 260, 200)
-  await feed(f, 50, 5900)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 100)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('exactly 200 ms of continuous above-threshold activity resets the full countdown', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5500)
-  await feed(f, 3500, 200)
-  await feed(f, 50, 5900)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 100)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('two separate short bursts do not combine to meet the 200 ms resumption threshold', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5000)
-  await feed(f, 4500, 100)
-  await feed(f, 50, 20)
-  await feed(f, 4500, 100)
-  await feed(f, 50, 980)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('possible speech onset at the deadline defers submission and then resets after confirmation', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5800)
-  // The first part of this packet completes six seconds of quiet. The
-  // louder tail must keep the microphone open while onset is evaluated.
-  await f.advance(300)
-  await f.audio(Buffer.concat([pcmWindow(50, 200), pcmWindow(3500, 100)]))
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 3500, 100)
-  await feed(f, 50, 5900)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 100)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('an unconfirmed short burst at the deadline resumes the existing countdown', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5900)
-  await feed(f, 3500, 100)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 100)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('a transport gap clears tentative speech resumption evidence', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 4000)
-  await feed(f, 3500, 100)
-  await f.advance(700)
-  await feed(f, 3500, 100)
-  await feed(f, 50, 5900)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 100)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('a brief softer sound above -46 dBFS still cannot reset the countdown', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5500)
-  await feed(f, 260, 180)
-  await feed(f, 50, 480)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 50, 20)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('the initial speech gate remains at -44 dBFS', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 230, 500)
-  await feed(f, 50, 6500)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 3500, 400)
-  await feed(f, 50, 6000)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('activity below -48 dBFS does not reset an armed countdown', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5500)
-  // Amplitude 150 is about -49.8 dBFS RMS.
-  await feed(f, 150, 500)
-  assert.equal(f.sent('stop').length, 1)
-})
-
-test('sustained noise between -48 and -46 dBFS no longer resets the countdown', async t => {
-  const f = await fixture(t)
-  await f.ready()
-  await feed(f, 3500, 400)
-  await feed(f, 50, 5500)
-  // Amplitude 210 is approximately -46.9 dBFS RMS: above the old floor,
-  // below the new one. It must count toward quiet despite lasting 500 ms.
-  await feed(f, 210, 480)
-  assert.equal(f.sent('stop').length, 0)
-  await feed(f, 210, 20)
-  assert.equal(f.sent('stop').length, 1)
-})
 
 const launch = f => new URL(f.sockets.at(-1).url).searchParams.get('launch')
 const bt = (f, event) => f.receive({ t: 'bt-check', launch: launch(f), event })
@@ -895,15 +267,17 @@ test('one launch identity per plugin instance, retained only on socket retry', a
   assert.notEqual(launch(await fixture(t)), id)
 })
 
-test('normal and held turns name G2 only after both capture and dictation are ready', async t => {
+test('manual turns name G2 only after both capture and dictation are ready', async t => {
   const f = await fixture(t)
   f.deferMicrophoneStart()
   await f.ready()
+  await f.gesture(GESTURE.hold)
+  await f.receive({ t: 'status', s: 'listening' })
   await f.advance(240) // allow the throttled BLE status update to arrive
   assert.match(f.display.get('status'), /Preparing/)
   await f.releaseMicrophoneStart()
   await f.advance(1000)
-  assert.equal(f.display.get('status'), '● Recording over G2 · 1.2s')
+  assert.match(f.display.get('status'), /Recording over G2/)
   await bt(f, 'pending')
   await bt(f, 'active')
   assert.match(f.display.get('status'), /Recording over G2/)
@@ -972,7 +346,7 @@ for (const event of ['blocked', 'lost', 'ended', 'disconnect', 'cancel', 'timeou
   })
 }
 
-async function authenticated(t, storage = new Map()) {
+async function authenticated(t, storage = new Map(), history = FRESH_HISTORY) {
   const f = await fixture(t, { storage })
   await f.open()
   const nonce = '2'.repeat(48)
@@ -987,8 +361,8 @@ async function authenticated(t, storage = new Map()) {
     new TextEncoder().encode('g2-bt-v1|' + launch(f) + '|' + nonce)), true)
   await f.receive({ t: 'bt-input', launch: launch(f) })
   await f.receive({ t: 'peer', page: true, glasses: true })
-  await f.receive(FRESH_HISTORY)
-  assert.deepEqual(f.sent('bt-start'), [{ t: 'bt-start', turn: 1, chat: null }])
+  await f.receive(history)
+  assert.equal(f.sent('bt-start').length, 0)
   assert.equal(f.sent('start').length, 0)
   return f
 }
@@ -998,93 +372,413 @@ async function packet(f, db = -30, turn = 1, windows = 5) {
   await f.receive({ t: 'bt-audio', turn, levels: Array(windows).fill(db) })
 }
 
-test('live BT signs each launch with a persistent key and waits for both page and headset', async t => {
-  const storage = new Map()
-  const f = await authenticated(t, storage)
-  const second = await authenticated(t, storage)
-  assert.equal(f.sent('bt-proof')[0].key, second.sent('bt-proof')[0].key)
-  assert.notEqual(f.sent('bt-proof')[0].proof, second.sent('bt-proof')[0].proof)
-  await packet(f)
-  await f.advance(160)
-  assert.match(f.display.get('status'), /Preparing/)
-  await f.receive({ t: 'status', s: 'listening' })
-  await f.advance(160)
-  assert.match(f.display.get('status'), /Recording over BT/)
-  await f.audio()
-  assert.equal(f.frames.length, 0)
-  await f.advance(1000)
-  await f.gesture(GESTURE.tap)
-  assert.deepEqual(f.sent('bt-stop'), [{ t: 'bt-stop', turn: 1 }])
-  assert.equal(f.sent('stop').length, 0)
-  assert.deepEqual(f.microphones, [])
-  await f.receive({ t: 'transcript', text: 'test question' })
-  await f.receive({ t: 'reply', done: true, text: 'test answer', chat: 'bt-chat' })
-  await f.advance(160)
-  assert.match(f.display.get('body'), /test answer/)
-  await f.gesture(GESTURE.hold)
-  assert.deepEqual(f.sent('bt-start')[1], { t: 'bt-start', turn: 2, chat: 'bt-chat' })
-  await f.receive({ t: 'status', s: 'listening' })
-  await f.receive({ t: 'bt-abort', turn: 1 })
-  await packet(f, -30, 2)
-  await f.advance(950)
-  await f.gesture(GESTURE.release)
-  assert.deepEqual(f.sent('bt-stop')[1], { t: 'bt-stop', turn: 2 })
-  assert.deepEqual(f.microphones, [])
-})
+for (const interruption of ['browser error', 'page disconnect', 'socket disconnect']) {
+  test(`${interruption} during microphone shutdown cannot submit a stale turn or prevent resync`, async t => {
+    const f = await fixture(t)
+    await f.ready()
+    await beginHold(f, false)
+    await f.advance(1000)
+    f.deferMicrophoneStop()
+    await f.gesture(GESTURE.release)
+    assert.equal(f.sent('stop').length, 0, 'submission waits for microphone shutdown')
 
-test('live BT quiet countdown resets on speech and ends in exactly one submit', async t => {
-  const f = await authenticated(t)
-  await f.receive({ t: 'status', s: 'listening' })
-  await f.advance(160)
-  assert.match(f.display.get('status'), /Preparing/)
-  for (let i = 0; i < 3; i++) await packet(f)
-  for (let i = 0; i < 45; i++) await packet(f, -80)
-  assert.match(f.display.get('status'), /Auto-send/)
-  for (let i = 0; i < 4; i++) await packet(f)
-  for (let i = 0; i < 59; i++) await packet(f, -80)
-  assert.equal(f.sent('bt-stop').length, 0)
-  await packet(f, -80)
-  await f.advance(4000)
-  assert.equal(f.sent('bt-stop').length, 1)
-  assert.equal(f.sent('bt-alive').length > 0, true)
-  assert.deepEqual(f.microphones, [])
-})
+    if (interruption === 'browser error') {
+      await f.receive({ t: 'status', s: 'error', error: 'page shows another chat' })
+    } else if (interruption === 'page disconnect') {
+      await f.receive({ t: 'peer', page: false, glasses: true })
+    } else await f.disconnect()
+    await f.releaseMicrophoneStop()
+    assert.equal(f.sent('stop').length, 0)
 
-for (const reason of ['double tap', 'early tap', 'lost during countdown', 'disconnected', 'error', 'no frames', 'silent timeout']) {
-  test('live BT never submits on ' + reason, async t => {
-    const f = await authenticated(t)
-    await f.receive({ t: 'status', s: 'listening' })
-    if (reason !== 'no frames' && reason !== 'early tap') {
-      for (let i = 0; i < 4; i++) await packet(f, reason === 'silent timeout' ? -80 : -30)
-      for (let i = 0; i < 40; i++) await packet(f, -80)
+    if (interruption === 'socket disconnect') {
+      await f.advance(1000)
+      await f.open()
     }
-    if (reason === 'double tap') await f.gesture(GESTURE.double)
-    if (reason === 'early tap') await f.gesture(GESTURE.tap)
-    if (reason === 'lost during countdown') {
-      assert.match(f.display.get('status'), /Auto-send/)
-      await f.receive({ t: 'bt-abort', turn: 1 })
-      assert.match(f.display.get('hint'), /BT mic lost/)
-    }
-    if (reason === 'disconnected') await f.disconnect()
-    if (reason === 'error') await f.receive({ t: 'status', s: 'error', error: 'dictation button not found' })
-    await f.advance(66_000)
-    if (['early tap', 'double tap', 'no frames', 'silent timeout'].includes(reason)) {
-      assert.deepEqual(f.sent('bt-cancel'), [{ t: 'bt-cancel', turn: 1 }])
-    }
-    assert.equal(f.sent('bt-stop').length + f.sent('stop').length, 0)
-    assert.deepEqual(f.microphones, [])
+    await f.receive({ t: 'peer', page: true, glasses: true })
+    await f.receive({ ...HISTORY, why: 'resync', chat: 'resynced-chat' })
+    await f.advance(250)
+    assert.equal(f.sent('start').length, 1, 'recovery must stay idle')
+    assert.doesNotMatch(f.display.get('status'), /Finishing dictation|Processing|Preparing dictation/)
+    // A fresh sync must restore an idle, manually usable conversation.
+    await f.gesture(GESTURE.hold)
+    assert.deepEqual(f.sent('start').at(-1), { t: 'start', chat: 'resynced-chat' })
+    assert.equal(f.sent('start').length, 2)
   })
 }
 
-test('late BT messages cannot change an established G2 turn', async t => {
+function assertIdle(f) {
+  for (const cmd of ['start', 'bt-start', 'stop', 'bt-stop', 'bt-alive']) assert.equal(f.sent(cmd).length, 0, cmd)
+  assert.deepEqual(f.microphones, [])
+  assert.equal(f.frames.length, 0)
+}
+
+async function beginHold(f, bluetooth, turn = 1) {
+  await f.gesture(GESTURE.hold)
+  await f.receive({ t: 'status', s: 'listening' })
+  if (bluetooth) await packet(f, -30, turn)
+}
+
+test('cached history, shortcut hold and duplicate synchronization never arm a microphone', async t => {
+  const f = await fixture(t, { cache: { chat: 'old', title: 'Cached', turns: [{ user: 'old', reply: 'reply' }] } })
+  await f.open()
+  await f.receive({ t: 'peer', page: true, glasses: true })
+  assert.equal(f.sent('get-history').length, 1)
+  await f.gesture(GESTURE.hold)
+  await f.receive(HISTORY)
+  await f.gesture(GESTURE.release)
+  await f.receive(HISTORY)
+  await f.receive({ ...FRESH_HISTORY, why: 'asked' })
+  await f.gesture(GESTURE.hold)
+  await f.receive(FRESH_HISTORY)
+  await f.gesture(GESTURE.release)
+  await f.receive(FRESH_HISTORY)
+  await f.gesture(GESTURE.foregroundEnter)
+  await f.gesture(GESTURE.foregroundExit)
+  await f.advance(65_000)
+  assert.deepEqual(f.sent('new-chat'), [{ t: 'new-chat' }])
+  assertIdle(f)
+  assert.match(f.display.get('status'), /New chat/)
+  assert.equal(f.display.get('hint'), 'Hold: talk · Swipe: scroll · 2 taps: menu')
+  await f.gesture(GESTURE.hold)
+  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: null }])
+})
+
+test('blank history before the peer notice needs no navigation or recording', async t => {
   const f = await fixture(t)
+  await f.open()
+  await f.receive({ ...FRESH_HISTORY, why: 'asked' })
+  await f.receive({ t: 'peer', page: true })
+  await f.receive(FRESH_HISTORY)
+  assertIdle(f)
+  assert.equal(f.sent('new-chat').length, 0)
+  await f.gesture(GESTURE.hold)
+  assert.equal(f.sent('start').length, 1)
+})
+
+test('failed HUD creation cannot start a held turn', async t => {
+  const f = await fixture(t, { startupResult: 1 })
   await f.ready({ history: FRESH_HISTORY })
+  await f.gesture(GESTURE.hold)
+  assertIdle(f)
+})
+
+test('the first double tap opens the menu during initial sync and Exit remains the default', async t => {
+  const f = await fixture(t)
+  await f.open()
+  await f.receive({ t: 'peer', page: true })
+  await f.gesture(GESTURE.double)
+  assert.ok(f.menuOpen())
+  await f.select(undefined)
+  await f.receive(HISTORY)
+  assert.deepEqual(f.shutdowns, [0])
+  assertIdle(f)
+})
+
+test('a deliberate selection from Chat history lets a hold continue the selected thread', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await f.gesture(GESTURE.double)
+  await f.select(2)
+  assert.equal(f.sent('list-chats').length, 1)
+  await f.receive({ t: 'chats', chats: [{ id: 'older', title: 'Past conversation', current: false }] })
+  await f.select(0)
+  assert.equal(f.sent('open-chat')[0].id, 'older')
+  await f.gesture(GESTURE.hold)
+  assertIdle(f)
+  await f.receive({ ...HISTORY, why: 'open-chat', chat: 'older' })
+  await f.gesture(GESTURE.hold)
+  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: 'older' }])
+})
+
+for (const failure of ['timeout', 'invalid acknowledgement', 'browser error', 'disconnect']) {
+  test('fresh chat ' + failure + ' blocks the old conversation until a deliberate retry', async t => {
+    const f = await fixture(t)
+    await f.open()
+    await f.receive({ t: 'peer', page: true })
+    await f.receive(HISTORY)
+    if (failure === 'timeout') await f.advance(20_100)
+    if (failure === 'invalid acknowledgement') await f.receive({ ...HISTORY, why: 'new-chat' })
+    if (failure === 'browser error') await f.receive({ t: 'status', s: 'error', error: 'new chat did not open' })
+    if (failure === 'disconnect') {
+      await f.disconnect()
+      await f.advance(1000)
+      await f.open()
+      await f.receive({ t: 'peer', page: true })
+    }
+    await f.receive(HISTORY)
+    await f.gesture(GESTURE.hold)
+    await f.gesture(GESTURE.release)
+    assertIdle(f)
+    assert.equal(f.sent('new-chat').length, 1)
+    await f.gesture(GESTURE.double)
+    await f.select(1)
+    assert.equal(f.sent('new-chat').length, 2)
+    await f.receive(FRESH_HISTORY)
+    assertIdle(f)
+    await f.gesture(GESTURE.hold)
+    assert.deepEqual(f.sent('start'), [{ t: 'start', chat: null }])
+  })
+}
+
+test('socket retry keeps existing conversation and requires fresh live history', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await f.disconnect()
+  await f.advance(1000)
+  await f.open()
+  await f.receive({ t: 'peer', page: true })
+  await f.gesture(GESTURE.hold)
+  await f.receive(HISTORY)
+  assertIdle(f)
+  assert.equal(f.sent('new-chat').length, 1)
+  await f.gesture(GESTURE.hold)
+  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: 'live-chat' }])
+})
+
+test('SDK microphone refusal cancels and does not retry on history events', async t => {
+  const f = await fixture(t, { microphoneResult: false })
+  await f.ready()
+  await f.gesture(GESTURE.hold)
+  await f.receive(HISTORY)
+  await f.gesture(GESTURE.release)
+  assert.equal(f.sent('cancel').length, 1)
+  assert.equal(f.sent('start').length, 1)
+  assert.equal(f.sent('stop').length, 0)
+})
+
+test('a late SDK start after release cannot resurrect a cancelled turn', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  f.deferMicrophoneStart()
+  await f.gesture(GESTURE.hold)
+  await f.advance(1100)
+  await f.gesture(GESTURE.release)
+  await f.releaseMicrophoneStart()
+  await f.advance(65000)
+  assert.equal(f.sent('cancel').length, 1)
+  assert.equal(f.sent('stop').length, 0)
+  assert.equal(f.microphones.at(-1).enabled, false)
+})
+
+test('double tap cancels a release while the SDK is shutting down', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await beginHold(f, false)
+  await f.advance(1100)
+  f.deferMicrophoneStop()
+  await f.gesture(GESTURE.release)
+  await f.gesture(GESTURE.double)
+  await f.releaseMicrophoneStop()
+  assert.equal(f.sent('cancel').length, 1)
+  assert.equal(f.sent('stop').length, 0)
+})
+
+test('text-container holds work without a system event and missing click types never submit', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await f.textGesture(GESTURE.hold)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.advance(1000)
+  await f.textGesture(undefined)
+  await f.textGesture(GESTURE.tap)
+  assert.equal(f.sent('stop').length, 0)
+  await f.textGesture(GESTURE.release)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('BT pairing signs a new challenge with the same key without starting audio', async t => {
+  const storage = new Map()
+  const first = await authenticated(t, storage)
+  const second = await authenticated(t, storage)
+  assert.equal(first.sent('bt-proof')[0].key, second.sent('bt-proof')[0].key)
+  assert.notEqual(first.sent('bt-proof')[0].proof, second.sent('bt-proof')[0].proof)
+  assertIdle(first)
+  assertIdle(second)
+})
+
+test('BT input selection still requests a fresh chat when the live thread has history', async t => {
+  const f = await authenticated(t, new Map(), HISTORY)
+  assert.equal(f.sent('new-chat').length, 1)
+  await f.gesture(GESTURE.hold)
+  await f.receive(FRESH_HISTORY)
+  await f.gesture(GESTURE.release)
+  assertIdle(f)
+  await f.gesture(GESTURE.hold)
+  assert.deepEqual(f.sent('bt-start'), [{ t: 'bt-start', turn: 1, chat: null }])
+})
+
+test('headset loss cancels with no fallback or late release submission', async t => {
+  const f = await authenticated(t)
+  await beginHold(f, true)
+  await f.advance(1800)
+  await f.receive({ t: 'bt-abort', turn: 1 })
+  await f.gesture(GESTURE.release)
+  await f.advance(200)
+  assert.match(f.display.get('hint'), /BT mic lost/)
+  assert.equal(f.sent('bt-stop').length, 0)
+  assert.deepEqual(f.microphones, [])
+})
+
+test('a malformed BT packet cannot make a hold ready to send', async t => {
+  const f = await authenticated(t)
+  await f.gesture(GESTURE.hold)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.receive({ t: 'bt-audio', turn: 1 })
+  await f.advance(1000)
+  assert.doesNotMatch(f.display.get('status'), /Recording over BT/)
+  await f.gesture(GESTURE.release)
+  assert.equal(f.sent('bt-cancel').length, 1)
+  assert.equal(f.sent('bt-stop').length, 0)
+})
+
+test('missing BT frames cancel at setup timeout, before a later release', async t => {
+  const f = await authenticated(t)
+  await f.gesture(GESTURE.hold)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.advance(15_100)
+  await f.gesture(GESTURE.release)
+  assert.equal(f.sent('bt-cancel').length, 1)
+  assert.equal(f.sent('bt-stop').length, 0)
+})
+
+test('late BT and diagnostic events cannot switch a G2 turn', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await beginHold(f, false)
   await f.receive({ t: 'bt-challenge', launch: launch(f), nonce: '5'.repeat(48) })
   await f.receive({ t: 'bt-input', launch: launch(f) })
+  await bt(f, 'pending')
   await f.receive({ t: 'bt-abort', turn: 0 })
   await f.audio()
+  await f.advance(500)
   assert.equal(f.frames.length, 1)
   assert.equal(f.sent('bt-proof').length, 0)
-  await f.advance(160)
   assert.match(f.display.get('status'), /Recording over G2/)
 })
+
+for (const bluetooth of [false, true]) {
+  const label = bluetooth ? 'BT' : 'G2'
+  const start = bluetooth ? 'bt-start' : 'start'
+  const stop = bluetooth ? 'bt-stop' : 'stop'
+  const cancel = bluetooth ? 'bt-cancel' : 'cancel'
+  async function idle(t) {
+    if (bluetooth) return authenticated(t)
+    const f = await fixture(t)
+    await f.ready()
+    return f
+  }
+
+  test(label + ' stays idle after launch, tap, orphan release and background events', async t => {
+    const f = await idle(t)
+    await f.gesture(GESTURE.tap)
+    await f.gesture(GESTURE.release)
+    await f.gesture(GESTURE.foregroundExit)
+    await f.gesture(GESTURE.foregroundEnter)
+    await f.audio()
+    await f.advance(61000)
+    assertIdle(f)
+    assert.equal(f.display.get('hint'), 'Hold: talk · Swipe: scroll · 2 taps: menu')
+  })
+
+  test(label + ' ignores taps while preparing and during recording, then submits exactly once', async t => {
+    const f = await idle(t)
+    await f.gesture(GESTURE.hold)
+    await f.gesture(GESTURE.tap)
+    await f.gesture(GESTURE.hold)
+    await f.receive({ t: 'status', s: 'listening' })
+    if (bluetooth) await packet(f)
+    await f.audio()
+    await f.advance(1200)
+    await f.gesture(GESTURE.tap)
+    assert.equal(f.sent(start).length, 1)
+    assert.equal(f.sent(stop).length, 0)
+    assert.equal(f.sent(cancel).length, 0)
+    assert.equal(f.display.get('hint'), 'Release: send · 2 taps: cancel')
+    assert.match(f.display.get('status'), new RegExp('Recording over ' + label))
+    await f.gesture(GESTURE.release)
+    await f.gesture(GESTURE.release)
+    assert.equal(f.sent(stop).length, 1)
+    if (bluetooth) {
+      assert.deepEqual(f.microphones, [])
+      assert.deepEqual(f.frames, [])
+      assert.deepEqual(f.sent(stop)[0], { t: 'bt-stop', turn: 1 })
+    } else {
+      assert.deepEqual(f.frames, [[1, 0, 2, 0]])
+      assert.deepEqual(f.sent(stop)[0], { t: 'stop', frames: 1, talkMs: 1200 })
+    }
+  })
+
+  test(label + ' speech followed by 12 seconds of silence cannot trigger a countdown or submit', async t => {
+    const f = await idle(t)
+    await beginHold(f, bluetooth)
+    if (bluetooth) for (let i = 0; i < 4; i++) await packet(f)
+    else await feed(f, 3500, 500)
+    for (let i = 0; i < 120; i++) {
+      if (bluetooth) await packet(f, -88)
+      else await feed(f, 50, 100)
+      assert.doesNotMatch(f.display.get('status'), /Auto-send|Tap to send|interrupted/)
+    }
+    assert.equal(f.sent(stop).length + f.sent(cancel).length, 0)
+    if (bluetooth) assert.ok(f.sent('bt-alive').length > 0)
+    else assert.equal(f.frames.length, 125)
+    await f.gesture(GESTURE.release)
+    assert.equal(f.sent(stop).length, 1)
+  })
+
+  test(label + ' interrupted hold cancels, then another hold uses the original source', async t => {
+    const f = await idle(t)
+    await beginHold(f, bluetooth)
+    await f.advance(1100)
+    await f.gesture(GESTURE.double)
+    await f.gesture(GESTURE.release)
+    assert.equal(f.sent(cancel).length, 1)
+    assert.equal(f.sent(stop).length, 0)
+    assert.equal(f.menuOpen(), false)
+    await beginHold(f, bluetooth, 2)
+    await f.advance(1100)
+    await f.gesture(GESTURE.release)
+    assert.equal(f.sent(start).length, 2)
+    assert.equal(f.sent(stop).length, 1)
+  })
+
+  test(label + ' follow-up after a completed reply stays in that thread and ignores stale input events', async t => {
+    const f = await idle(t)
+    await beginHold(f, bluetooth)
+    await f.advance(1000)
+    await f.gesture(GESTURE.release)
+    await f.receive({ t: 'transcript', text: 'Question' })
+    await f.receive({ t: 'reply', text: 'Answer', done: true, chat: 'thread' })
+    await f.advance(250)
+    assert.match(f.display.get('body'), /Answer/)
+    await beginHold(f, bluetooth, 2)
+    await f.receive({ t: 'bt-abort', turn: 1 })
+    await f.advance(1200)
+    await f.gesture(GESTURE.release)
+    assert.equal(f.sent(start)[1].chat, 'thread')
+    assert.equal(f.sent(stop).length, 2)
+  })
+
+  for (const reason of ['too short', 'at limit', 'suspended timer', 'just before limit', 'page lost', 'socket lost', 'page error']) {
+    test(label + ' release behavior with ' + reason, async t => {
+      const f = await idle(t)
+      await beginHold(f, bluetooth)
+      const offset = bluetooth ? 100 : 0
+      if (reason === 'at limit') {
+        await f.advance(59_999 - offset)
+        assert.equal(f.sent(cancel).length + f.sent(stop).length, 0)
+        await f.advance(1)
+        assert.equal(f.sent(cancel).length, 1)
+      } else if (reason === 'suspended timer') f.suspendTimers(61_000)
+      else if (reason === 'just before limit') await f.advance(59_999 - offset)
+      else if (reason !== 'too short') {
+        await f.advance(2000)
+        if (reason === 'page lost') await f.receive({ t: 'peer', page: false })
+        if (reason === 'socket lost') await f.disconnect()
+        if (reason === 'page error') await f.receive({ t: 'status', s: 'error', error: 'page shows another chat' })
+      }
+      await f.gesture(GESTURE.release)
+      assert.equal(f.sent(stop).length, reason === 'just before limit' ? 1 : 0)
+      if (['too short', 'at limit', 'suspended timer'].includes(reason)) assert.equal(f.sent(cancel).length, 1)
+    })
+  }
+}

@@ -1,10 +1,9 @@
 // ChatGPT Relay, glasses side (Even Hub plugin): talk to chatgpt.com through
 // the G2 Relay Android app on the same phone, read the whole conversation.
 //
-//   open          fresh conversation, then one automatic recording
-//   silence       submit the launch recording after six seconds of quiet
-//   tap           submit the automatic recording immediately
-//   hold          subsequent turns: talk while pressed, release to submit
+//   open          prepare a fresh conversation with both inputs idle
+//   hold          talk while pressed, release to submit
+//   single tap    select a menu item only
 //   swipe up/down scroll the conversation by a screen
 //   double tap    menu (while talking: cancel)
 //   menu Exit    close the HUD immediately; first item is selected by default
@@ -14,7 +13,7 @@
 // its own), so a turn never lands in a conversation the glasses don't show.
 // Refresh in the menu asks the page to drop a stuck turn and resend the
 // conversation; if it doesn't answer, the app reloads chatgpt.com.
-// A tap also ends a held recording whose release got lost.
+// A lost release cancels the turn at 60 seconds.
 // Leave tap-then-hold to the firmware's native contextual menu.
 //
 // The screen has three text containers: a dim status line, the conversation
@@ -55,7 +54,6 @@ const LINE_UNITS = Number(params.get('units') ?? 48)
 const BODY_LINES = Number(params.get('lines') ?? 8)
 const MAX_TALK_MS = 60_000
 const MIN_TALK_MS = 800
-const AUTO_SEND_SILENCE_MS = 6_000
 const CACHE_KEY = 'chatrelay.history'
 const CACHE_TURNS = 20
 
@@ -133,49 +131,40 @@ const st = {
 }
 
 let closingHud = false
-// This opportunity belongs to a new plugin launch, not reconnects, history
-// updates, or the native contextual menu's foreground events.
-let launchPending = startupReady && !params.get('calib')
+// Synchronizing the browser and selecting an input do not authorize a turn.
+// Only a new hold after live history is ready can start one.
+type ChatSetup = 'initial' | 'opening' | 'ready' | 'failed'
+let chatSetup: ChatSetup = 'initial'
 let liveHistoryReceived = false
-let launchAwaitingNewChat = false
-const LAUNCH_NEW_CHAT_TIMEOUT_MS = 20_000
-let launchNewChatTimer: ReturnType<typeof setTimeout> | null = null
-let recordingOrigin: 'launch' | 'hold' | null = null
-let launchSilence: LaunchSilenceDetector | null = null
+const NEW_CHAT_TIMEOUT_MS = 20_000
+let newChatTimer: ReturnType<typeof setTimeout> | null = null
+let holding = false
 let pendingStopIntent: { sendIt: boolean } | null = null
 let inputReady = false
 
-function clearLaunchNewChatWait() {
-  launchAwaitingNewChat = false
-  if (launchNewChatTimer !== null) clearTimeout(launchNewChatTimer)
-  launchNewChatTimer = null
+function settleChat(confirmed: boolean) {
+  if (newChatTimer !== null) clearTimeout(newChatTimer)
+  newChatTimer = null
+  chatSetup = confirmed ? 'ready' : 'failed'
 }
 
-function cancelLaunchStart() {
-  launchPending = false
-  clearLaunchNewChatWait()
-}
-
-function maybeStartLaunchRecording() {
-  if (btTest || !launchPending || !startupReady || closingHud || st.list || st.phase !== 'idle') return
-  if (st.ws !== 'open' || ws?.readyState !== WebSocket.OPEN || !st.page || !liveHistoryReceived || st.chat === undefined) return
-  // The browser persists across HUD closes. Never auto-record in an existing
-  // conversation. Wait for a specifically acknowledged, empty new chat.
-  if (launchAwaitingNewChat) return
-  if (st.chat !== null || st.turns.length !== 0) {
-    launchAwaitingNewChat = true
-    launchNewChatTimer = setTimeout(() => {
-      cancelLaunchStart()
-      flash('New chat not confirmed · Menu > New chat', 6000)
-    }, LAUNCH_NEW_CHAT_TIMEOUT_MS)
-    send({ t: 'new-chat' })
+function requestFreshChat() {
+  if (chatSetup === 'opening') return
+  chatSetup = 'opening'
+  newChatTimer = setTimeout(() => {
+    settleChat(false)
     render()
-    return
-  }
-  // A genuinely blank live page needs no navigation. Consume the opportunity
-  // before the async microphone request to prevent duplicate recordings.
-  cancelLaunchStart()
-  void startTalk('launch')
+  }, NEW_CHAT_TIMEOUT_MS)
+  send({ t: 'new-chat' })
+}
+
+// The browser outlives the HUD. Ask once per new launch, or reuse a page
+// that is already blank. A retry of the socket must not replace an active chat.
+function prepareLaunchChat() {
+  if (btTest || !startupReady || closingHud || chatSetup !== 'initial' || st.phase !== 'idle') return
+  if (st.ws !== 'open' || ws?.readyState !== WebSocket.OPEN || !st.page || !liveHistoryReceived) return
+  if (st.chat === null && st.turns.length === 0) settleChat(true)
+  else requestFreshChat()
 }
 
 // --- wrapping ----------------------------------------------------------------
@@ -311,9 +300,6 @@ function statusLine(lines: number): string {
       return '◎ Preparing dictation…'
     case 'listening': {
       if (!inputReady) return '◎ Preparing dictation…'
-      const remaining = launchSilence?.remainingMs(now)
-      if (remaining != null) return `● Auto-send in ${Math.max(1, Math.ceil(remaining / 1000))}s`
-      if (launchSilence?.audioInterrupted(now)) return '○ Audio interrupted · Tap to send'
       return recordingLine(useBt ? 'BT' : 'G2', st.talkStartedAt)
     }
     case 'waiting':
@@ -339,12 +325,13 @@ function hintLine(): string {
   if (btTest) return btTest === 'active' ? 'Tap: stop · 2 taps: cancel'
     : btTest === 'pending' ? '2 taps: cancel' : '2 taps: menu'
   if (st.notice) return st.notice
-  if (launchAwaitingNewChat) return 'Opening new chat · 2 taps: cancel'
-  if (launchPending) return 'Starting voice · 2 taps: cancel'
+  if (chatSetup === 'failed') return 'New chat not confirmed · Menu > New chat'
+  if (chatSetup === 'opening') return 'Opening new chat…'
+  if (st.page && !liveHistoryReceived && st.phase === 'idle') return 'Loading chat…'
   switch (st.phase) {
     case 'starting':
     case 'listening':
-      return recordingOrigin === 'launch' ? 'Tap: send · 2 taps: cancel' : 'Release: send · 2 taps: cancel'
+      return 'Release: send · 2 taps: cancel'
     case 'waiting':
     case 'replying':
       return 'Swipe: scroll · 2 taps: menu'
@@ -400,7 +387,6 @@ const MENU: ListPage = {
 }
 
 async function openList(page: ListPage) {
-  cancelLaunchStart()
   st.list = page
   await bridge.rebuildPageContainer(
     new RebuildPageContainer({
@@ -469,8 +455,11 @@ function chatsPage(n: number): ListPage {
 }
 
 function openChat(c: Chat) {
-  if (c.current) return showLatestTurn()
   if (busy()) return flash('Finish current turn before switching')
+  // Selecting a chat is an explicit override of the initial blank page.
+  settleChat(true)
+  if (c.current) return showLatestTurn()
+  liveHistoryReceived = false
   // Show nothing of the old conversation meanwhile; its history follows.
   st.turns = []
   st.live = null
@@ -580,26 +569,22 @@ async function provePlugin(socket: WebSocket, nonce: string) {
 function liveAudio(msg: any) {
   if (!useBt || msg.turn !== btTurn || !st.live) return
   if (msg.t === 'bt-abort') {
-    if (st.phase !== 'waiting' && recordingOrigin === null) return
-    if (talkTimer) clearInterval(talkTimer)
-    talkTimer = null
+    if (st.phase !== 'waiting' && !holding) return
+    clearHold()
     pendingStopIntent = null
-    recordingOrigin = null
-    launchSilence = null
     st.live = null
     st.phase = 'idle'
     return flash('BT mic lost · Cancelled', 5000)
   }
-  if (!recordingOrigin || !Array.isArray(msg.levels)) return
-  const now = performance.now()
+  if (!holding || !Array.isArray(msg.levels)) return
+  // The existing companion still includes window levels. Only the first
+  // verified packet and the frame count matter for push-to-talk.
   if (!inputReady) {
     inputReady = true
-    st.talkStartedAt = now
+    st.talkStartedAt = performance.now()
     render()
   }
   st.frames++
-  if (st.phase === 'listening' && recordingOrigin === 'launch' && now - st.talkStartedAt < MAX_TALK_MS &&
-      msg.levels.length && launchSilence?.pushLevels(msg.levels, now)) void stopTalk(true)
 }
 
 function finishBtTest(result: 'lost' | 'blocked' | 'ended', notify = false) {
@@ -615,8 +600,7 @@ function finishBtTest(result: 'lost' | 'blocked' | 'ended', notify = false) {
 function testUpdate(event: string) {
   if (closingHud || chatSocket) return
   if ((event === 'pending' || event === 'standby') && !btTest) {
-    const ready = launchPending && !st.list && st.phase === 'idle'
-    cancelLaunchStart()
+    const ready = startupReady && !params.get('calib') && !st.list && st.phase === 'idle'
     btTest = event
     st.turns = []
     st.live = null
@@ -646,12 +630,11 @@ function connect() {
     backoff = 1000
     st.ws = 'open'
     render()
-    maybeStartLaunchRecording()
   }
   socket.onclose = ev => {
     if (ws !== socket || closingHud) return
     if (btTest) return finishBtTest('lost')
-    cancelLaunchStart()
+    if (chatSetup === 'opening') settleChat(false)
     liveHistoryReceived = false
     st.ws = `retry in ${backoff / 1000}s`
     console.debug(`[relay] broker closed ${ev.code}`)
@@ -717,7 +700,7 @@ function onMessage(msg: any) {
       if (msg.page && !st.page) send({ t: 'get-history' })
       if (!msg.page) {
         liveHistoryReceived = false
-        if (st.page) cancelLaunchStart()
+        if (chatSetup === 'opening') settleChat(false)
       }
       // A reload or crash mid-turn: no reply is coming.
       if (!msg.page && st.page && busy()) pageLost()
@@ -735,12 +718,8 @@ function onMessage(msg: any) {
       st.chat = msg.chat ?? null
       st.cached = false
       liveHistoryReceived = msg.chat === null || typeof msg.chat === 'string'
-      if (launchAwaitingNewChat && msg.why === 'new-chat') {
-        if (msg.chat === null && st.turns.length === 0) clearLaunchNewChatWait()
-        else {
-          cancelLaunchStart()
-          flash('New chat not confirmed · Menu > New chat', 6000)
-        }
+      if (chatSetup === 'opening' && msg.why === 'new-chat') {
+        settleChat(msg.chat === null && st.turns.length === 0)
       }
       if (st.phase === 'error') st.phase = 'idle'
       showLatestTurn()
@@ -756,16 +735,11 @@ function onMessage(msg: any) {
       break
     case 'status':
       if (msg.s === 'error') {
-        cancelLaunchStart()
-        recordingOrigin = null
-        launchSilence = null
-        pendingStopIntent = null
+        if (chatSetup === 'opening') settleChat(false)
+        interruptHold()
         st.notice = ''
         st.phase = 'error'
         st.detail = errorText(String(msg.error ?? 'Unknown error'))
-        if (talkTimer) clearInterval(talkTimer)
-        talkTimer = null
-        if (!useBt) void bridge.audioControl(false)
         showLatestTurn()
       } else if (msg.s === 'listening' && st.phase === 'starting') {
         st.phase = 'listening'
@@ -795,25 +769,20 @@ function onMessage(msg: any) {
       }
       break
   }
+  prepareLaunchChat()
   render()
-  maybeStartLaunchRecording()
 }
 
 function pageLost() {
-  cancelLaunchStart()
-  recordingOrigin = null
-  launchSilence = null
-  pendingStopIntent = null
-  if (talkTimer) clearInterval(talkTimer)
-  talkTimer = null
-  if (!useBt) void bridge.audioControl(false)
+  interruptHold()
   st.live = null
   st.phase = 'error'
   st.detail = 'ChatGPT page disconnected. Message or reply may not have been delivered.'
 }
 
 function newChat() {
-  cancelLaunchStart()
+  if (chatSetup === 'opening') return
+  liveHistoryReceived = false
   st.turns = []
   st.live = null
   st.top = 0
@@ -822,208 +791,75 @@ function newChat() {
   st.cached = false
   st.firstReplyAt = 0
   st.phase = 'idle'
-  send({ t: 'new-chat' })
+  requestFreshChat()
   void saveCache()
 }
 
-// --- launch-only audio endpoint detection -----------------------------------
-// The Even SDK supplies signed 16-bit little-endian PCM at 16 kHz. Analyze
-// 20 ms windows, without changing or retaining the audio sent to the broker.
-// This is an adaptive energy detector, not a speech-recognition model. Its
-// conservative thresholds favor continued listening over premature submission.
-const PCM_SAMPLES_PER_MS = 16
-const PCM_WINDOW_MS = 20
-const PCM_WINDOW_SAMPLES = PCM_SAMPLES_PER_MS * PCM_WINDOW_MS
-const PCM_GAP_MS = 500
-const SPEECH_ARM_MS = 200
-const SPEECH_RESUME_MS = 200
-const MIN_SPEECH_DBFS = -44
-const MIN_RESUME_DBFS = -46
-// Start with the proven G2 settings. Earbud gain can be tuned independently.
-const BT_SPEECH_DBFS = -44
-const BT_RESUME_DBFS = -46
+// --- push-to-talk ----------------------------------------------------------
+let talkTimer: ReturnType<typeof setInterval> | null = null
+let holdLimit: ReturnType<typeof setTimeout> | null = null
+let heldAt = 0
 
-class LaunchSilenceDetector {
-  private readonly speechFloor: number
-  private readonly resumeFloor: number
-
-  constructor(bluetooth = false) {
-    this.speechFloor = bluetooth ? BT_SPEECH_DBFS : MIN_SPEECH_DBFS
-    this.resumeFloor = bluetooth ? BT_RESUME_DBFS : MIN_RESUME_DBFS
-  }
-
-  private noiseDb = -58
-  private evidenceMs = 0
-  private resumeEvidenceMs = 0
-  private armed = false
-  private quietMs = 0
-  private quietSince: number | null = null
-  private lastAudioAt: number | null = null
-  private samples = 0
-  private sum = 0
-  private sumSquares = 0
-
-  private resetQuiet() {
-    this.quietMs = 0
-    this.quietSince = null
-  }
-
-  private resetWindow() {
-    this.samples = this.sum = this.sumSquares = 0
-  }
-
-  private interrupt() {
-    // A lost/delayed audio event is not evidence of quiet. Require a fresh,
-    // continuous quiet interval after a gap, and discard incomplete windows.
-    this.resetQuiet()
-    this.resetWindow()
-    this.evidenceMs = 0
-    this.resumeEvidenceMs = 0
-    this.lastAudioAt = null
-  }
-
-  audioInterrupted(now: number): boolean {
-    return this.lastAudioAt !== null && now - this.lastAudioAt > PCM_GAP_MS
-  }
-
-  remainingMs(now: number): number | null {
-    if (!this.armed || this.quietSince === null || this.lastAudioAt === null || this.audioInterrupted(now)) return null
-    // Require both actual received quiet audio and elapsed time; timers or
-    // a burst of buffered events cannot invent missing seconds of silence.
-    const observedMs = Math.min(this.quietMs, Math.max(0, now - this.quietSince))
-    return Math.max(0, AUTO_SEND_SILENCE_MS - observedMs)
-  }
-
-  push(pcm: Uint8Array, now: number): boolean {
-    if (!pcm.length || pcm.length % 2 !== 0 || pcm.length / 2 / PCM_SAMPLES_PER_MS > PCM_GAP_MS) {
-      this.interrupt()
-      return false
-    }
-    if (this.audioInterrupted(now)) this.interrupt()
-    this.lastAudioAt = now
-    const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength)
-    const count = pcm.length / 2
-    for (let i = 0; i < count; i++) {
-      const sample = view.getInt16(i * 2, true) / 32768
-      this.sum += sample
-      this.sumSquares += sample * sample
-      if (++this.samples < PCM_WINDOW_SAMPLES) continue
-      const mean = this.sum / this.samples
-      const variance = Math.max(1e-12, this.sumSquares / this.samples - mean * mean)
-      const db = 10 * Math.log10(variance)
-      this.resetWindow()
-
-      this.observe(db, now - (count - i - 1) / PCM_SAMPLES_PER_MS)
-    }
-    return this.shouldSend(now)
-  }
-
-  // Bluetooth PCM stays in the companion. Each number represents exactly
-  // one complete 320-sample window, even when Android reads a partial frame.
-  pushLevels(levels: number[], now: number): boolean {
-    if (!levels.length || levels.length > PCM_GAP_MS / PCM_WINDOW_MS ||
-        levels.some(db => !Number.isFinite(db) || db < -120.01 || db > 0.01)) {
-      this.interrupt()
-      return false
-    }
-    if (this.audioInterrupted(now)) this.interrupt()
-    this.lastAudioAt = now
-    levels.forEach((db, i) => this.observe(db, now - (levels.length - i - 1) * PCM_WINDOW_MS))
-    return this.shouldSend(now)
-  }
-
-  private observe(db: number, endAt: number) {
-    const speechDb = Math.max(this.speechFloor, this.noiseDb + 12)
-    const resumeDb = Math.max(this.resumeFloor, this.noiseDb + 8)
-    const backgroundDb = resumeDb
-    if (db < backgroundDb || (!this.armed && db < speechDb)) {
-      const target = Math.max(-80, Math.min(-35, db))
-      this.noiseDb += (target - this.noiseDb) * (target < this.noiseDb ? 0.05 : 0.015)
-    }
-
-    if (!this.armed) {
-      if (db >= speechDb) this.evidenceMs += PCM_WINDOW_MS
-      else this.evidenceMs = Math.max(0, this.evidenceMs - PCM_WINDOW_MS)
-      if (this.evidenceMs >= SPEECH_ARM_MS) this.armed = true
-      this.resetQuiet()
-      return
-    }
-
-    if (db >= resumeDb) {
-      // A breath, click or other brief loud event pauses the countdown,
-      // but only 200 ms of consecutive qualifying windows resets it.
-      // Do not submit while a possible speech onset is being evaluated.
-      this.resumeEvidenceMs = Math.min(SPEECH_RESUME_MS, this.resumeEvidenceMs + PCM_WINDOW_MS)
-      if (this.resumeEvidenceMs >= SPEECH_RESUME_MS) this.resetQuiet()
-      return
-    }
-
-    // Brief activity did not qualify as resumed speech. Preserve the
-    // accumulated quiet time, excluding the louder candidate windows.
-    this.resumeEvidenceMs = 0
-    if (this.quietSince === null) this.quietSince = endAt - PCM_WINDOW_MS
-    this.quietMs += PCM_WINDOW_MS
-  }
-
-  private shouldSend(now: number): boolean {
-    // Evaluate only after the entire packet. A candidate onset at the
-    // deadline must either resolve as brief noise or reset the countdown.
-    return this.resumeEvidenceMs === 0 && this.remainingMs(now) === 0
-  }
+function clearHold() {
+  holding = false
+  if (talkTimer !== null) clearInterval(talkTimer)
+  if (holdLimit !== null) clearTimeout(holdLimit)
+  talkTimer = holdLimit = null
 }
 
-// --- talking ---------------------------------------------------------------
-let talkTimer: ReturnType<typeof setInterval> | null = null
+function interruptHold() {
+  const wasHolding = holding
+  clearHold()
+  pendingStopIntent = null
+  if (wasHolding && !useBt) void bridge.audioControl(false)
+}
 
-async function startTalk(origin: 'launch' | 'hold' = 'hold') {
-  cancelLaunchStart()
-  if (btTest) return
-  if (st.ws !== 'open' || !st.page) return render()
-  if (closingHud || st.list || busy()) return
-  recordingOrigin = origin
+async function startTalk() {
+  if (!startupReady || btTest || closingHud || st.list || busy() || holding) return
+  if (st.ws !== 'open' || ws?.readyState !== WebSocket.OPEN || !st.page) return render()
+  if (chatSetup !== 'ready' || !liveHistoryReceived || st.chat === undefined) return render()
+
+  holding = true
   inputReady = false
-  launchSilence = origin === 'launch' ? new LaunchSilenceDetector(useBt) : null
   st.phase = 'starting'
   st.live = { user: '', reply: '', done: false }
   st.frames = 0
   st.firstReplyAt = 0
   st.doneAt = 0
-  st.detail = ''
-  st.talkStartedAt = performance.now()
+  st.detail = st.notice = ''
+  heldAt = st.talkStartedAt = performance.now()
   showLatestTurn()
   render()
+  const turn = st.live
   const start = useBt ? { t: 'bt-start', turn: ++btTurn } : { t: 'start' }
-  send(st.chat === undefined ? start : { ...start, chat: st.chat })
-  // Never leave a second timer running (a leaked one kept sending "stop" every 500 ms).
-  if (talkTimer) clearInterval(talkTimer)
-  if (useBt) {
-    // No SDK microphone request at any point on the Bluetooth path.
-    talkTimer = setInterval(() => {
-      if (!recordingOrigin) return
-      const elapsed = performance.now() - st.talkStartedAt
-      if ((!inputReady || st.phase === 'starting') && elapsed >= 15_000) {
+  send({ ...start, chat: st.chat })
+
+  // Bound the whole hold, even while a microphone request is pending.
+  holdLimit = setTimeout(() => {
+    if (holding && st.live === turn) void stopTalk(false)
+  }, MAX_TALK_MS)
+  talkTimer = setInterval(() => {
+    if (!holding || st.live !== turn) return
+    if (useBt) {
+      if ((!inputReady || st.phase === 'starting') && performance.now() - heldAt >= 15_000) {
         void stopTalk(false)
         return flash('BT mic unavailable · Cancelled', 4000)
       }
-      if (elapsed >= MAX_TALK_MS) {
-        const submit = recordingOrigin === 'hold'
-        void stopTalk(submit)
-        if (!submit) flash('Recording timed out · Hold to talk', 4000)
-        return
-      }
       send({ t: 'bt-alive', turn: btTurn })
-      render()
-    }, 500)
+    }
+    render()
+  }, 500)
+  if (useBt) return
+
+  const ok = await bridge.audioControl(true, AudioInputSource.Glasses).catch(() => false)
+  // An older async mic request cannot stop a newer turn or rearm a cancelled one.
+  if (st.live !== turn && holding) return
+  if (!holding || st.live !== turn) {
+    if (ok) void bridge.audioControl(false)
     return
   }
-  const turn = st.live
-  const ok = await bridge.audioControl(true, AudioInputSource.Glasses)
-  if (st.live !== turn && recordingOrigin !== null) return
-  // The page may already have refused the turn (another chat, a reply still going).
-  if (recordingOrigin === null || (st.phase !== 'starting' && st.phase !== 'listening')) return void bridge.audioControl(false)
   if (!ok) {
-    recordingOrigin = null
-    launchSilence = null
+    clearHold()
     st.phase = 'error'
     st.detail = 'Glasses microphone did not start.'
     st.live = null
@@ -1032,60 +868,41 @@ async function startTalk(origin: 'launch' | 'hold' = 'hold') {
   }
   inputReady = true
   render()
-  talkTimer = setInterval(() => {
-    if (st.phase !== 'listening' && st.phase !== 'starting') {
-      if (talkTimer) clearInterval(talkTimer)
-      talkTimer = null
-    } else if (performance.now() - st.talkStartedAt > MAX_TALK_MS) {
-      // An unattended launch should not submit a minute of ambient audio.
-      // Held recordings keep their existing maximum-duration submission.
-      const sendIt = recordingOrigin === 'hold'
-      void stopTalk(sendIt)
-      if (!sendIt) flash('Recording timed out · Hold to talk', 4000)
-    }
-    else render()
-  }, 500)
 }
 
-async function stopTalk(sendIt: boolean) {
-  if (recordingOrigin === null) {
-    // Honor cancellation until the pending microphone shutdown actually
-    // sends the stop command; a concurrent tap cannot submit a second turn.
-    if (!sendIt && pendingStopIntent) pendingStopIntent.sendIt = false
+async function stopTalk(released: boolean) {
+  if (!holding) {
+    // Double-tap can still cancel a release during asynchronous SDK shutdown.
+    if (!released && pendingStopIntent) pendingStopIntent.sendIt = false
     return
   }
   const live = st.live
-  const intent = { sendIt }
+  const end = performance.now()
+  // A late release can reach us before a throttled timer. Check both paths.
+  const expired = end - heldAt >= MAX_TALK_MS
+  const tooShort = !inputReady || (useBt && st.phase !== 'listening') || end - st.talkStartedAt < MIN_TALK_MS
+  const intent = { sendIt: released && !expired && !tooShort }
   pendingStopIntent = intent
-  recordingOrigin = null
-  launchSilence = null
-  if (talkTimer) clearInterval(talkTimer)
-  talkTimer = null
-  if (!useBt) await bridge.audioControl(false)
-  // A disconnect/error or a different turn may arrive while the bridge stops
-  // capture. Do not overwrite that state or submit the stale turn afterward.
+  clearHold()
+  if (!useBt) {
+    try { await bridge.audioControl(false) } catch { intent.sendIt = false }
+  }
   if (pendingStopIntent !== intent) return
   pendingStopIntent = null
   if (st.live !== live || (st.phase !== 'starting' && st.phase !== 'listening')) return
-  sendIt = intent.sendIt
   st.stoppedAt = performance.now()
-  // A brush of the touchpad records next to nothing, and ChatGPT answers that
-  // with an empty transcript: drop it instead.
-  if (sendIt && ((useBt && (!inputReady || st.phase !== 'listening')) || st.stoppedAt - st.talkStartedAt < MIN_TALK_MS)) {
-    sendIt = false
-    flash('Too short; cancelled · Hold to talk')
-  }
-  if (sendIt) {
+  if (intent.sendIt) {
     send(useBt ? { t: 'bt-stop', turn: btTurn }
-      : { t: 'stop', frames: st.frames, talkMs: Math.round(st.stoppedAt - st.talkStartedAt) })
+      : { t: 'stop', frames: st.frames, talkMs: Math.round(end - st.talkStartedAt) })
     st.phase = 'waiting'
     st.detail = 'Finishing dictation'
-    // Ticks the waiting/replying clock on the status line only.
     const tick = setInterval(() => (st.phase === 'waiting' || st.phase === 'replying' ? render() : clearInterval(tick)), 500)
   } else {
     send(useBt ? { t: 'bt-cancel', turn: btTurn } : { t: 'cancel' })
     st.live = null
     st.phase = 'idle'
+    if (expired) flash('Recording timed out · Cancelled', 4000)
+    else if (released && tooShort) flash('Too short · Cancelled', 2500)
   }
   render()
 }
@@ -1105,7 +922,6 @@ function scroll(dir: 1 | -1) {
 // The private beta can use immediate exit. Do not send a new turn or cancel
 // an already submitted reply; the companion browser keeps running.
 async function closeHudImmediately() {
-  cancelLaunchStart()
   if (closingHud) return
   closingHud = true
   try {
@@ -1134,17 +950,9 @@ bridge.onEvenHubEvent(event => {
   }
   if (event.audioEvent) {
     if (useBt) return
-    if (recordingOrigin !== null && (st.phase === 'starting' || st.phase === 'listening')) {
+    if (holding && ws?.readyState === WebSocket.OPEN) {
       st.frames++
-      const pcm = new Uint8Array(event.audioEvent.audioPcm)
-      if (ws?.readyState === WebSocket.OPEN) {
-        ws.send(pcm)
-        const now = performance.now()
-        if (st.phase === 'listening' && recordingOrigin === 'launch' && now - st.talkStartedAt < MAX_TALK_MS &&
-            launchSilence?.push(pcm, now)) {
-          void stopTalk(true)
-        }
-      }
+      ws.send(new Uint8Array(event.audioEvent.audioPcm))
     }
     return
   }
@@ -1159,30 +967,20 @@ bridge.onEvenHubEvent(event => {
   const talking = st.phase === 'listening' || st.phase === 'starting'
   switch (type) {
     case OsEventTypeList.DOUBLE_CLICK_EVENT:
-      if (launchPending) {
-        cancelLaunchStart()
-        return flash('Auto recording cancelled · Hold to talk')
-      }
       return void (talking ? stopTalk(false) : openList(MENU))
     case OsEventTypeList.CLICK_EVENT:
-      // Submit the launch recording, or a held turn whose release was lost.
-      if (talking) void stopTalk(true)
+      // Menu selections are handled above. A tap never starts or submits a turn.
       return
     case OsEventTypeList.LONG_PRESS_EVENT:
-      // A custom launch shortcut can deliver its press/release to the new
-      // plugin. Wait for the automatic path; do not relabel it as held.
-      if (launchPending) return
       if (st.phase === 'waiting' || st.phase === 'replying') flash('Wait for reply · Stuck? Menu > Refresh', 4000)
       else if (!talking) void startTalk()
       return
     case OsEventTypeList.LONG_PRESS_RELEASE_EVENT:
-      if (talking && recordingOrigin === 'hold') void stopTalk(true)
+      if (talking && holding) void stopTalk(true)
       return
     case OsEventTypeList.SCROLL_BOTTOM_EVENT:
-      cancelLaunchStart()
       return scroll(1)
     case OsEventTypeList.SCROLL_TOP_EVENT:
-      cancelLaunchStart()
       return scroll(-1)
   }
 })
