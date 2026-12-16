@@ -30,7 +30,7 @@
     events: [],
     live: null, // { queue, stream, next, frames } while a live turn is open
     onStream: null, // callback(kind) when the page gets a synthetic stream
-    onTranscribe: null, // callback(status, ms) when the dictation upload answers
+    onTranscribe: null, // per-release callback(status, ms, result) for the dictation upload
   }
   let panel = null // set by mountPanel()
 
@@ -75,13 +75,16 @@
 
   const live = {
     begin() {
-      state.live = { queue: [], dest: null, stream: null, next: 0, frames: 0, samples: 0 }
+      state.live = { queue: [], dest: null, stream: null, next: 0, frames: 0, samples: 0, hasSignal: false }
       log('live turn: waiting for the page to open the mic')
     },
     push(bytes) {
       const l = state.live
       if (!l) return
       const int16 = new Int16Array(bytes.buffer ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) : bytes)
+      // Preserve every sample, including quiet speech and natural pauses.
+      // Only an entirely zero buffer is known to contain no audio.
+      l.hasSignal ||= int16.some(sample => sample !== 0)
       l.frames++
       l.samples += int16.length
       if (l.dest) scheduleLive(l, int16)
@@ -234,19 +237,41 @@
     }
   }
 
-  // Logs which endpoint the dictation upload goes to and how it answers.
-  const AUDIO_URL = /transcri|audio|speech|voice|dictat/i
+  // Bind the observer when this request starts. An old or cancelled
+  // upload can finish after the next recording has already begun.
+  const TRANSCRIPTION = /\/(?:transcribe|transcriptions?|dictation)(?:\/|$)/i
   const realFetch = window.fetch.bind(window)
   window.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     const method = init?.method ?? (input instanceof Request ? input.method : 'GET')
-    const watch = AUDIO_URL.test(url) && method !== 'GET'
+    const notify = state.onTranscribe
+    if (!notify || method.toUpperCase() !== 'POST' || !TRANSCRIPTION.test(new URL(url, location.href).pathname)) {
+      return realFetch(input, init)
+    }
     const t0 = performance.now()
-    const res = await realFetch(input, init)
-    if (watch) {
-      const path = new URL(url, location.href).pathname
-      log(`fetch ${method} ${path} → ${res.status} in ${Math.round(performance.now() - t0)} ms`)
-      state.onTranscribe?.(res.status, Math.round(performance.now() - t0))
+    const elapsed = () => Math.round(performance.now() - t0)
+    let res
+    try {
+      res = await realFetch(input, init)
+    } catch (err) {
+      notify(0, elapsed(), 'failed')
+      throw err
+    }
+    const ms = elapsed()
+    log('dictation response', res.status, ms + ' ms')
+    if (!res.ok) notify(res.status, ms, 'failed')
+    else if (res.status === 204) notify(res.status, ms, 'empty')
+    else {
+      // Read a copy, never the page's original body. Do not put speech or
+      // response content in logs. Unrecognized formats use the composer.
+      let copy
+      try { copy = res.clone() } catch {}
+      if (!copy) notify(res.status, ms, 'unknown')
+      else copy.json().then(data => {
+        const value = typeof data === 'string' ? data : data?.text ?? data?.transcript
+        if (typeof value !== 'string') notify(res.status, ms, 'unknown')
+        else notify(res.status, ms, value.trim() ? 'received' : 'empty', value)
+      }, () => notify(res.status, ms, 'unknown'))
     }
     return res
   }

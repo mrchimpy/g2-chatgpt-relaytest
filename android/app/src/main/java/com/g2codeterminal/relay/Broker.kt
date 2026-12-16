@@ -193,7 +193,7 @@ class Broker internal constructor(
         val obj = try {
             JSONObject(message)
         } catch (e: JSONException) {
-            Log.w(TAG, "$role: non-JSON text ${message.take(80)}")
+            Log.w(TAG, "$role: invalid JSON")
             return
         }
         val t = obj.optString("t")
@@ -222,7 +222,7 @@ class Broker internal constructor(
         }
         if (role == "glasses" && (t == "stop" || t == "cancel")) turnEnd()
         if (role == "page" && t == "status") Relay.update { it.copy(phase = obj.optString("s")) }
-        if (!(t == "reply" && !obj.optBoolean("done"))) Log.i(TAG, "$role → ${other[role]}: ${summarize(obj)}")
+        logTurn(role, t, obj)
         sendTo(other.getValue(role)) { it.send(message) }
         if (role != "ctl") sendTo("ctl") { it.send(message) }
     }
@@ -260,14 +260,30 @@ class Broker internal constructor(
         }
     }
 
-    /** Short log line for a JSON message; long text fields are cut. */
-    private fun summarize(obj: JSONObject): String {
-        val out = JSONObject()
-        for (key in obj.keys()) {
-            val v = obj.get(key)
-            out.put(key, if (v is String && v.length > 80) v.take(80).replace("\n", "⏎") + "…(${v.length})" else v)
+    // Use the logcat timestamp and allowlisted state names only. Prompts,
+    // replies, sidebar titles, chat IDs and arbitrary error text stay out.
+    private fun logTurn(role: String, type: String, obj: JSONObject) {
+        val event = when (type) {
+            "start", "stop", "cancel", "refresh", "list-chats", "get-history", "new-chat", "open-chat" -> type
+            "history" -> "history turns=" + (obj.optJSONArray("turns")?.length() ?: 0)
+            "chats" -> "sidebar count=" + (obj.optJSONArray("chats")?.length() ?: 0)
+            "reply" -> if (obj.optBoolean("done")) "reply complete" else return
+            "transcript" -> "transcript received"
+            "status" -> when (val stage = obj.optString("s")) {
+                "listening", "finishing", "transcribing", "sent", "idle" -> stage
+                "error" -> when (obj.optString("error")) {
+                    "reply still in progress" -> "reply busy"
+                    "no reply started", "reply timed out" -> "reply timeout"
+                    "No speech detected. Hold to retry." -> "empty transcription"
+                    "no transcribe response" -> "transcription timeout"
+                    "Transcription failed. Hold to retry." -> "transcription failed"
+                    else -> "error"
+                }
+                else -> return
+            }
+            else -> return
         }
-        return out.toString()
+        Log.i("G2RelayTurn", "$role $event")
     }
 }
 

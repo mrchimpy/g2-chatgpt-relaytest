@@ -134,7 +134,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Use earbuds for My Relay?")
             .setMessage("Allow microphone access, then open My Relay within 90 seconds to pair the next local plugin. " +
-                "The plugin starts dictation automatically, including when locked. Verified headset audio goes to your " +
+                "With plugin 0.6.2, hold to talk and release to send, including when locked. Verified headset audio goes to your " +
                 "ChatGPT session. Without a headset the glasses record. Android may briefly switch to the phone mic if " +
                 "the route changes. Tap BT on to disable and forget this pairing.")
             .setNegativeButton("Cancel", null)

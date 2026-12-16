@@ -99,7 +99,7 @@ object Relay {
             rt.webExtensionController.ensureBuiltIn(EXT_URL, EXT_ID).accept(
                 {
                     extensionOrigin = it?.metaData?.baseUrl?.trimEnd('/')
-                    Log.i(TAG, "extension ${it?.id} ${it?.metaData?.version} ready at $extensionOrigin")
+                    Log.i("G2RelayTurn", "extension ${it?.metaData?.version} ready")
                 },
                 { Log.e(TAG, "extension failed to install", it) },
             )

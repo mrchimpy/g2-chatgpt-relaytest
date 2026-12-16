@@ -120,9 +120,9 @@
   }
   // Leftover text would ride along with the next transcript (a failed or
   // interrupted turn leaves its transcript there): empty it and check.
-  async function emptyComposer(why) {
+  async function emptyComposer(why, id = turnId) {
     const had = composerText().length
-    for (let i = 0; i < 3 && composerText(); i++) {
+    for (let i = 0; id === turnId && i < 3 && composerText(); i++) {
       clearComposer()
       await sleep(150)
     }
@@ -130,28 +130,27 @@
     return !composerText()
   }
   const labelSet = () => new Set(buttons().map(labelOf).filter(Boolean))
-  // ChatGPT is writing a reply: its stop button is up (not dictation's "Stop dictation").
-  const streaming = () => [...document.querySelectorAll(watch.SEL.stop)].some(b => !/dictation|听写/i.test(labelOf(b)))
+  // Use exactly the same visible generation controls as the reply observer.
+  const streaming = () => watch.generating()
+  watch.hooks.composerReady = () => !!composer() && visible(findButton(CFG.dictate)) && !findButton(CFG.dictateCancel)
 
   // --- turn state machine --------------------------------------------------
   let phase = 'idle'
   let before = null // composer text and button labels before dictation
   let streamOpened = null
-  let transcribed = null
 
   mic.state.onStream = (kind, ctxState) => {
     streamOpened = { kind, ctxState, at: at() }
   }
-  mic.state.onTranscribe = (code, ms) => {
-    transcribed = { code, ms, at: at() }
-  }
-
   // Every start and cancel bumps turnId. A start or stop still waiting on the
   // page when that happens drops out quietly: a double tap reaches us as a
   // start followed half a second later by a cancel, while the start waits.
   let turnId = 0
   async function start(msg = {}) {
+    const requested = turnId
     await pendingNav
+    if (requested !== turnId) return
+    watch.reconcile()
     // A new turn while a reply streams would take that reply for its own.
     if (phase === 'sending' || phase === 'replying' || streaming()) {
       log('start refused: a reply is still streaming')
@@ -169,7 +168,7 @@
     const stale = () => id !== turnId
     t0 = performance.now()
     phase = 'starting'
-    streamOpened = transcribed = null
+    streamOpened = null
     mic.live.begin() // queue frames from the first one, even before the page opens the mic
     const ctx = mic.audioContext()
     if (ctx.state !== 'running') {
@@ -193,31 +192,41 @@
     if (!btn) return fail('dictation button not found', { buttons: [...labelSet()].slice(0, 40) })
     // chatgpt.com keeps unsent drafts, e.g. a transcript from a failed turn;
     // the glasses cannot see it, so it must not ride along with this one.
-    if (!(await emptyComposer('before dictation'))) return fail('composer not empty')
+    const cleared = await emptyComposer('before dictation')
     if (stale()) return
+    if (!cleared) return fail('composer not empty')
     before = { text: composerText(), labels: labelSet() }
     press(btn)
     log(`clicked "${labelOf(btn)}"`)
     const opened = await waitFor(() => stale() || streamOpened, 4000)
-    if (stale()) return closeDictation()
+    if (stale()) return closeDictation(turnId)
     if (!opened) return fail('page did not open the mic after the dictation click')
     phase = 'listening'
     status('listening', { ctx: streamOpened.ctxState })
   }
 
   // The dictation a cancelled start opened after all.
-  async function closeDictation() {
-    const c = await waitFor(() => findButton(CFG.dictateCancel), 2000)
+  async function closeDictation(id) {
+    if (phase !== 'idle') return
+    const c = await waitFor(() => id !== turnId || findButton(CFG.dictateCancel), 2000)
+    if (id !== turnId || phase !== 'idle') return
     if (c) press(c)
     log(`start dropped after a cancel${c ? `, clicked "${labelOf(c)}"` : ''}`)
     if (phase === 'idle') mic.live.close()
   }
 
   async function stop() {
-    if (phase === 'starting') await waitFor(() => phase !== 'starting', 4000)
-    if (phase !== 'listening') return log(`stop ignored in phase ${phase}`)
     const id = turnId
     const stale = () => id !== turnId
+    if (phase === 'starting') await waitFor(() => stale() || phase !== 'starting', 4000)
+    if (stale()) return
+    if (phase === 'starting') return fail('Dictation did not start. Hold to retry.')
+    if (phase !== 'listening') return log('stop ignored in phase ' + phase)
+    if (mic.state.live?.hasSignal === false) {
+      const cancelButton = findButton(CFG.dictateCancel)
+      if (cancelButton) press(cancelButton)
+      return fail(mic.state.live.samples ? 'No speech detected. Hold to retry.' : 'No audio received. Hold to retry.')
+    }
     phase = 'finishing'
     status('finishing')
     await mic.live.end()
@@ -225,32 +234,54 @@
     const added = buttons().filter(b => !before.labels.has(labelOf(b)))
     const done = findButton(CFG.dictateDone, { among: added }) ?? findButton(CFG.dictateDone)
     if (!done) return fail('dictation done button not found', { added: added.map(labelOf) })
-    press(done)
-    log(`clicked "${labelOf(done)}"`)
+    // Only this release can authorize a send. An empty HTTP 200 is a
+    // terminal result, even though the composer never receives a draft.
+    let transcribed = null
+    const normalize = text => text.replace(/\s+/g, ' ').trim()
     phase = 'transcribing'
+    mic.state.onTranscribe = (code, ms, result, expected) => {
+      if (!stale() && phase === 'transcribing') {
+        transcribed = { ms, result, expected, received: performance.now() }
+      }
+    }
     status('transcribing')
+    press(done)
     const text = await waitFor(() => {
-      if (stale()) return 'stale'
-      const now = composerText()
-      return transcribed && now && now !== before.text ? now : null
+      if (stale()) return true
+      if (!transcribed) return null
+      const { result, expected, received } = transcribed
+      if (result === 'failed' || result === 'empty') return true
+      const draft = composerText()
+      if (draft && draft !== before.text && (!expected || normalize(draft) === normalize(expected))) return draft
+      // A completed response in an unknown format still needs a composer
+      // update. Allow the UI to settle without waiting the full network limit.
+      if (!expected && performance.now() - received >= 5000) return true
+      return null
     }, CFG.transcriptTimeoutMs)
-    if (stale()) return log('stop: a new turn started, dropped this one')
+    if (stale()) return log('transcription dropped after a turn change')
+    mic.state.onTranscribe = null
     mic.live.close()
-    if (!text) return fail(transcribed ? `transcript empty (transcribe ${transcribed.code})` : 'no transcribe response')
+    if (transcribed?.result === 'failed') return fail('Transcription failed. Hold to retry.')
+    if (transcribed?.result === 'empty') return fail('No speech detected. Hold to retry.')
+    if (typeof text !== 'string') return fail(transcribed ? 'No matching transcript. Hold to retry.' : 'no transcribe response')
     toBridge({ t: 'transcript', text, at: at(), transcribeMs: transcribed.ms })
     if (!CFG.autoSend) {
       phase = 'idle'
       return status('ready to send (autoSend off)')
     }
     const send = await waitFor(() => {
+      if (stale()) return true
       const b = findButton(CFG.send) ?? [...document.querySelectorAll(CFG.sendCss)].find(e => !e.closest('nav, aside'))
       return visible(b) ? b : null
     }, 3000)
+    if (stale()) return
+    if (composerText() !== text) return fail('Draft changed. Check the phone before retrying.')
     if (!send) return fail('send button not found or disabled', { added: [...labelSet()].filter(l => !before.labels.has(l)) })
     phase = 'sending'
     const sentAt = performance.now()
-    watch.arm()
+    watch.arm(id)
     press(send)
+    if (stale() || phase !== 'sending') return
     log(`clicked "${labelOf(send)}"`)
     status('sent')
     phase = 'replying'
@@ -263,14 +294,22 @@
     const tick = setInterval(() => {
       if (id !== turnId || phase !== 'replying') return clearInterval(tick)
       const waited = performance.now() - sentAt
-      const started = watch.turns.at(-1)?.t0 > sentAt
+      const last = watch.turns.at(-1)
+      const started = last?.relayId === id && (last.text || streaming() || last.state === 'in_progress')
       if (!started && waited > CFG.replyStartTimeoutMs) clearInterval(tick), fail('no reply started')
       else if (waited > CFG.replyTimeoutMs) clearInterval(tick), fail('reply timed out')
     }, 1000)
   }
 
-  async function cancel(why = 'cancel') {
+  function invalidateTurn() {
     turnId++
+    mic.state.onTranscribe = null
+    watch.disarm()
+    clearTimeout(pendingTimer)
+  }
+
+  async function cancel(why = 'cancel') {
+    invalidateTurn()
     const c = findButton(CFG.dictateCancel)
     if (c) press(c)
     log(`cancelled (${why}) in phase ${phase}${c ? `, clicked "${labelOf(c)}"` : ''}`)
@@ -281,6 +320,7 @@
   }
 
   function fail(error, extra = {}) {
+    invalidateTurn()
     // A transcript that never went out stays in the composer otherwise.
     if (phase === 'transcribing' || phase === 'sending') void emptyComposer('failed turn')
     phase = 'error'
@@ -302,13 +342,19 @@
   }
   let lastSent = 0
   let pendingTimer = null
+  // A passive browser turn or a delayed update from a previous send must
+  // never complete, interrupt or supply text to the current dictation.
+  const ownsReply = turn => turn.relayId === turnId && (phase === 'replying' || phase === 'sending')
   watch.hooks.onStart = turn => {
+    if (!ownsReply(turn)) return
     toBridge({ t: 'reply', n: turn.n, text: '', done: false, at: at() })
   }
   watch.hooks.onUpdate = turn => {
+    if (!ownsReply(turn)) return
     const due = lastSent + CFG.replyThrottleMs - performance.now()
     clearTimeout(pendingTimer)
     const sendNow = () => {
+      if (!ownsReply(turn) || turn.done) return
       lastSent = performance.now()
       toBridge({ t: 'reply', n: turn.n, text: replyText(turn), done: false, at: at() })
     }
@@ -316,9 +362,12 @@
     else pendingTimer = setTimeout(sendNow, due)
   }
   watch.hooks.onDone = (turn, reason) => {
+    if (!ownsReply(turn)) return
+    if (!turn.text) return fail('No reply text received. Check this chat on the phone.')
     clearTimeout(pendingTimer)
     toBridge({ t: 'reply', n: turn.n, text: replyText(turn), done: true, reason, chat: chatId(), at: at() })
-    if (phase === 'replying' || phase === 'sending') phase = 'idle'
+    phase = 'idle'
+    status('idle', { why: 'reply complete' })
     payHistory()
   }
 
@@ -373,12 +422,16 @@
   const sameChat = want => chatId() === want || (want === null && chatId() === createdChat)
   let owedHistory = null
   function payHistory() {
-    if (owedHistory) void settledHistory(owedHistory)
+    if (!owedHistory) return
+    const why = owedHistory
+    owedHistory = null
+    if (phase === 'error' && why === 'navigated') return
+    void settledHistory(why)
   }
-  function sendHistory(why) {
+  function sendHistory(why, refreshSnapshot = false) {
     // Mid-turn the DOM holds a half-written reply; the glasses already have it.
     // It goes out when the turn ends instead (see payHistory).
-    if (phase !== 'idle' && phase !== 'error') {
+    if (!refreshSnapshot && phase !== 'idle' && phase !== 'error') {
       owedHistory = why
       return log(`history (${why}) deferred in phase ${phase}`)
     }
@@ -393,6 +446,7 @@
   // moment later: wait until the text stops changing, and a little longer
   // while some reply is still empty (it may really be, e.g. an image).
   async function settledHistory(why) {
+    const requested = turnId
     let last = '', same = 0
     for (let i = 0; i < 20 && same < 3; i++) {
       await sleep(300)
@@ -401,6 +455,17 @@
       same = sig === last ? same + 1 : 0
       last = sig
       if (same && turns.every(t => t.reply)) break
+    }
+    // A history response clears the HUD error. Do not let work queued
+    // before a failed recording hide its retry hint. A new request or an
+    // explicit navigation still gets the current history.
+    if (requested !== turnId && why === 'navigated') return
+    if (requested !== turnId && phase === 'error' && (why === 'asked' || why === 'glasses connected')) {
+      // A reconnecting HUD still needs its initial history. Give the error
+      // time to render, unless the user has already started a new turn.
+      const failed = turnId
+      await sleep(2500)
+      if (failed !== turnId) return
     }
     sendHistory(why)
   }
@@ -530,6 +595,7 @@
   let listingChats = false
   async function listChats() {
     if (listingChats) return
+    watch.reconcile()
     listingChats = true
     let opened = false
     const path = location.pathname
@@ -582,21 +648,27 @@
   // now. A reply still streaming keeps going (start refuses until it ends);
   // the history follows again when it is done.
   async function refresh() {
-    turnId++
+    watch.reconcile()
+    const latest = watch.turns.at(-1)
+    // Keep ownership of a live reply until its actual completion. The HUD
+    // needs a snapshot now to acknowledge Refresh and avoid a page reload.
+    if (streaming() || (latest && ownsReply(latest) && !latest.done && watch.inFlight(latest))) {
+      sendHistory('refresh', true)
+      owedHistory = 'refresh'
+      return
+    }
+    invalidateTurn()
+    const id = turnId
     const c = findButton(CFG.dictateCancel)
     if (c) press(c)
     mic.live.close()
     if (sidebarButton('close-sidebar-button', CLOSE_SIDEBAR)) closeSidebar()
-    const writing = streaming()
-    log(`refresh in phase ${phase}${c ? ', cancelled dictation' : ''}${writing ? ', reply still streaming' : ''}`)
-    if (!writing) {
-      watch.finishTurn('refresh')
-      await emptyComposer('refresh')
-    }
+    watch.finishTurn('refresh')
+    await emptyComposer('refresh')
+    if (id !== turnId) return
     phase = 'idle'
     lastPath = location.pathname
     await settledHistory('refresh')
-    if (writing) owedHistory = 'refresh'
   }
 
   // --- debugging -----------------------------------------------------------
@@ -656,7 +728,7 @@
       case 'new-chat':
         return (pendingNav = navigation(newChat).catch(err => fail(String(err))))
       case 'refresh':
-        return void navigation(refresh).catch(err => fail(String(err)))
+        return (pendingNav = navigation(refresh).catch(err => fail(String(err))))
       case 'peer':
         log(`peers: glasses ${msg.glasses ? 'on' : 'off'}`)
         if (msg.glasses && !glassesOn) void settledHistory('glasses connected')

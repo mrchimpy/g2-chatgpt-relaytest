@@ -54,7 +54,7 @@ async function fixture(t, options = {}) {
     }
     window.__replyWatch = {
       SEL: { user: '[data-role="user"]', assistant: '[data-role="assistant"]', assistantText: '.reply', stop: '[data-reply-stop]' },
-      hooks: {}, turns: [], arm() {}, finishTurn() {},
+      hooks: {}, turns: [], arm() {}, disarm() {}, finishTurn() {}, generating: () => false, reconcile() {},
     }
     document.querySelector('#dictate').onclick = () => window.__synthMic.state.onStream('fixture', 'running')
     const renderConversation = () => {
@@ -322,7 +322,10 @@ for (const end of ['stop', 'cancel']) {
     await page.evaluate(() => {
       window.eventsLog = []
       window.actions = []
-      window.__replyWatch = { SEL: { stop: '[data-stop]' }, hooks: {}, turns: [], arm() {} }
+      window.__replyWatch = {
+        SEL: { stop: '[data-stop]' }, hooks: {}, turns: [], arm(id) { this.id = id },
+        generating: () => false, disarm() {}, reconcile() {},
+      }
       const el = id => document.getElementById(id)
       window.request = t => window.postMessage('g2>page:' + JSON.stringify({ t }), '*')
       window.addEventListener('message', ev => {
@@ -343,7 +346,7 @@ for (const end of ['stop', 'cancel']) {
       }
       el('send').onclick = () => {
         actions.push('send')
-        setTimeout(() => window.__replyWatch.hooks.onDone({ n: 1, text: 'Local reply' }, 'fixture'), 20)
+        setTimeout(() => window.__replyWatch.hooks.onDone({ n: 1, relayId: window.__replyWatch.id, text: 'Local reply' }, 'fixture'), 20)
       }
     })
     await page.addScriptTag({ content: source })

@@ -28,13 +28,13 @@
     turnState: '[data-talvt-turn-state]',
     stop: 'button[aria-label^="Stop"], button[aria-label="停止"], [data-testid="stop-button"]',
     copy: 'button[aria-label="Copy"], button[aria-label="复制"], [data-testid="copy-turn-action-button"]',
-    turn: '[data-turn-key], article, [data-testid^="conversation-turn"]',
+    turn: '[data-content-search-turn-key], [data-turn-key], article, [data-testid^="conversation-turn"]',
   }
   const SSE_SAMPLE = 40 // raw events kept per turn, for learning the stream format
   const COMPLETE_GRACE_MS = 300 // let the last DOM update land after turn-state flips
   const opts = { logButtons: false } // __replyWatch.opts.logButtons = true to log every button label change
   // relay-main.js sets these to forward the reply to the glasses.
-  const hooks = { onStart: null, onUpdate: null, onDone: null }
+  const hooks = { onStart: null, onUpdate: null, onDone: null, composerReady: null }
   const STABLE_MS = 1500
   const POLL_MS = 100
   const CONVERSATION_URL = /\/backend-api\/(f\/)?conversation(\?|$)/
@@ -45,18 +45,46 @@
 
   const turns = []
   let turn = null // the turn being watched
-  let armed = null // assistant elements present just before relay-main.js clicked send
+  let armed = null // snapshot taken before the relay clicks Send
 
-  // The reply is the last assistant element that wasn't on the page when the
-  // turn started (element identity, since a new chat re-renders the list).
-  // Fallback: a page may add the empty reply element in the same render as the
-  // stop button, before the turn opens; an in-progress last message is the reply.
+  // Inactive chats and desktop controls can stay mounted on a mobile page.
+  // A fixed-position button can be visible even with a null offsetParent.
+  function visible(el) {
+    if (!el || el.closest('nav, aside, [hidden], [inert], [aria-hidden="true"]') || !el.getClientRects().length) return false
+    const style = getComputedStyle(el)
+    return style.visibility === 'visible' && style.opacity !== '0'
+  }
+
+  function generating() {
+    return [...document.querySelectorAll(SEL.stop)].some(b => {
+      if (!visible(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false
+      const label = (b.getAttribute('aria-label') ?? '').trim()
+      if (/dictation|听写|read|speech|voice|recording|playback/i.test(label)) return false
+      return b.dataset.testid === 'stop-button' ||
+        /^(?:Stop(?:$|[ (]+(?:generating|streaming|response|answering|responding|thinking|esc)\b)|停止(?:生成|回复)?$)/i.test(label)
+    })
+  }
+
+  const stateOf = el => (el.closest(SEL.turnState) ?? el.closest(SEL.turn)?.querySelector(SEL.turnState))?.dataset.talvtTurnState ?? null
+  const messageId = el => el.closest('[data-message-id]')?.dataset.messageId ?? el.querySelector('[data-message-id]')?.dataset.messageId
+  function snapshot(relayId) {
+    const existing = new Set(document.querySelectorAll(SEL.assistant))
+    return { relayId, existing, ids: new Set([...existing].map(messageId).filter(Boolean)) }
+  }
+
+  // Only a visible answer after the latest question can belong to this send.
+  // Retain its identity through the in_progress -> complete transition.
   function replyElement(t) {
-    const all = [...document.querySelectorAll(SEL.assistant)]
-    for (let i = all.length - 1; i >= 0; i--) if (!t.existing.has(all[i])) return all[i]
-    const last = all[all.length - 1]
-    const state = last?.closest(SEL.turnState)?.dataset.talvtTurnState ?? last?.querySelector(SEL.turnState)?.dataset.talvtTurnState
-    return state === 'in_progress' ? last : null
+    const all = [...document.querySelectorAll(SEL.user + ', ' + SEL.assistant)]
+    for (let i = all.length - 1; i >= 0; i--) {
+      const el = all[i]
+      if (!visible(el)) continue
+      if (el.matches(SEL.user)) return null
+      if (el === t.el || (t.relayId == null && stateOf(el) === 'in_progress')) return el
+      if (!t.existing.has(el) && !t.ids.has(messageId(el))) return el
+      return null
+    }
+    return null
   }
   const textOf = el => (el.querySelector(SEL.assistantText) ?? el).innerText.trim()
   const buttonLabels = () => new Set([...document.querySelectorAll('button[aria-label]')].map(b => b.getAttribute('aria-label')))
@@ -67,7 +95,7 @@
       n: turns.length + 1,
       reason,
       t0: now(),
-      existing: armed ?? new Set(document.querySelectorAll(SEL.assistant)),
+      ...(armed ?? snapshot(null)),
       el: null,
       text: '',
       firstTextAt: null,
@@ -77,6 +105,7 @@
       sseText: null,
       sseEvents: 0,
       requests: 0,
+      pendingStream: false,
       lastBeat: now(),
       labels: buttonLabels(),
       state: null,
@@ -95,22 +124,34 @@
     log(`#${turn.n} signal ${signal} at ${turn.signals[signal]} ms, text ${turn.text.length} chars`)
   }
 
-  // turn-state "complete" ends the turn on its own; stop/actions/sse are
-  // only logged for comparison. Pages without turn-state (the mock) fall back
-  // to stop + actions; anything else times out 10 s after the text settles.
-  function checkDone() {
+  const inFlight = t => t.pendingStream || t.state === 'in_progress'
+
+  // A quiet period alone cannot tell a completed answer from a long tool
+  // call. A live Stop button vetoes every passive completion signal.
+  function checkDone(stopping) {
     const s = turn.signals
-    if (s.complete != null) {
-      if (now() - turn.lastChangeAt >= COMPLETE_GRACE_MS) finishTurn('complete')
+    if (stopping) return
+    const elapsed = now() - turn.t0
+    const stillFor = now() - turn.lastChangeAt
+    if (s.complete != null && stillFor >= COMPLETE_GRACE_MS && elapsed - s.complete >= COMPLETE_GRACE_MS) return finishTurn('complete')
+    if (!turn.text) {
+      if (turn.failedAt != null && now() - turn.failedAt >= STABLE_MS) finishTurn('request failed')
+      else if (s.stop != null && elapsed - s.stop >= 15000) finishTurn('stopped without text')
       return
     }
-    // The stop button went away and no text ever came (an error, or a reply
-    // the selectors can't read): end the turn rather than wait forever.
-    if (s.stop != null && !turn.text && now() - turn.t0 - s.stop > 15000) return finishTurn('stopped without text')
-    if (s.stable == null) return
-    const sinceStable = now() - turn.t0 - s.stable
-    if (turn.state == null && s.stop != null && s.actions != null && (s.sse != null || sinceStable > 3000)) finishTurn('stop+actions')
-    else if (sinceStable > 10000) finishTurn('timeout, missing ' + ['complete', 'stop', 'actions'].filter(k => s[k] == null).join('+'))
+    if (stillFor < STABLE_MS) return
+    mark('stable')
+    if (turn.pendingStream) return
+    const stopped = s.stop != null && elapsed - s.stop >= (turn.state === 'in_progress' ? STABLE_MS : COMPLETE_GRACE_MS)
+    const closed = s.sse != null && turn.sseEnd === 'closed'
+    const ready = hooks.composerReady?.()
+    // A frozen state attribute requires independent end-of-turn evidence.
+    if (s.actions != null && (stopped || closed) && (ready || turn.state !== 'in_progress')) return finishTurn('actions + generation ended')
+    if (closed && stopped) return finishTurn('stop + stream closed')
+    if (stillFor >= 5000 && ready && (stopped || s.actions != null || closed)) return finishTurn('composer ready')
+    if (turn.state === 'in_progress') return
+    // Some layouts expose just a visible answer and an available composer.
+    if (stillFor >= 12000 && ready && turn.el?.isConnected) finishTurn('settled answer + composer ready')
   }
 
   function finishTurn(reason) {
@@ -123,7 +164,6 @@
         `${t.updates} DOM updates, first text ${t.firstTextAt ?? '-'} ms, ` +
         `signals ${JSON.stringify(t.signals)}, sse events ${t.sseEvents}, sse text ${sseMatch}`,
     )
-    log(`#${t.n} text: ${t.text.slice(0, 120).replace(/\n/g, '⏎')}${t.text.length > 120 ? '…' : ''}`)
     hooks.onDone?.(t, reason)
   }
 
@@ -145,11 +185,11 @@
   }
 
   function poll() {
-    // Turns open on the stop button or the conversation request, not on new
-    // user bubbles: an existing chat renders its old bubbles after page load.
-    // Not dictation's "Stop dictation", which the English stop selector also matches.
-    const stopVisible = [...document.querySelectorAll(SEL.stop)].some(b => !/dictation|听写/i.test(b.getAttribute('aria-label') ?? ''))
-    if (stopVisible && (!turn || turn.done)) startTurn('stop button appeared')
+    const stopVisible = generating()
+    // A fast response can appear between polls without a visible Stop
+    // transition or a recognized fetch. Only do the DOM fallback when armed.
+    if (armed && (stopVisible || replyElement(armed))) startTurn(stopVisible ? 'stop button appeared' : 'new assistant message')
+    else if (stopVisible && (!turn || turn.done)) startTurn('stop button appeared')
     if (!turn || turn.done) return
 
     // Read the text before checking signals, so each signal logs the text it saw.
@@ -164,17 +204,17 @@
         turn.firstTextAt ??= Math.round(now() - turn.t0)
         delete turn.signals.stable // text moved again
         hooks.onUpdate?.(turn)
-      } else if (turn.text && now() - turn.lastChangeAt >= STABLE_MS) {
-        mark('stable')
       }
       const article = el.closest(SEL.turn) ?? el.parentElement
-      if (article?.querySelector(SEL.copy)) mark('actions')
-      const state = (el.closest(SEL.turnState) ?? article?.querySelector(SEL.turnState))?.dataset.talvtTurnState ?? null
+      if (article && [...article.querySelectorAll(SEL.copy)].some(visible)) mark('actions')
+      else delete turn.signals.actions
+      const state = stateOf(el)
       if (state !== turn.state) {
         log(`#${turn.n} turn-state ${turn.state ?? '(none)'} → ${state ?? '(none)'} at ${Math.round(now() - turn.t0)} ms`)
         turn.state = state
       }
       if (state === 'complete' && turn.text) mark('complete')
+      else delete turn.signals.complete
     }
     if (opts.logButtons) {
       const labels = buttonLabels()
@@ -185,15 +225,17 @@
       }
       turn.labels = labels
     }
-    if (stopVisible) turn.sawStop = true
-    else if (turn.sawStop) mark('stop')
+    if (stopVisible) {
+      turn.sawStop = true
+      delete turn.signals.stop
+    } else if (turn.sawStop) mark('stop')
     // While a turn is open, say every 3 s what the selectors see, so a changed
     // page structure shows up in the log instead of as silence.
     if (now() - turn.lastBeat > 3000) {
       turn.lastBeat = now()
       log(`#${turn.n} waiting ${Math.round((now() - turn.t0) / 1000)} s: ${JSON.stringify(selectorCounts())}, reply ${el ? `${turn.text.length} chars` : 'not found'}`)
     }
-    checkDone()
+    checkDone(stopVisible)
   }
 
   // Passive copy of the page's own response stream (Response.clone()).
@@ -203,11 +245,12 @@
   // {v: {message}} or {p: "", o: "add", v: {message}}. Only appends to
   // /message/content/parts/N of an assistant text message are reply text;
   // metadata paths such as model_dil_v2/fallbackMarkdown repeat the same text.
-  async function readSse(res, t) {
+  async function readSse(res, t, terminal) {
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
     let buf = ''
     let text = ''
+    let end = 'closed'
     let lastP = null
     let lastO = null
     const PART = /^\/message\/content\/parts\/\d+$/
@@ -236,12 +279,12 @@
       } catch (err) {
         // chatgpt.com aborts the request itself once it has the whole reply.
         if (err?.name !== 'AbortError') throw err
-        t.sseEnd = 'aborted by page'
+        end = 'aborted by page'
         break
       }
       const { value, done } = chunk
       if (done) break
-      buf += decoder.decode(value, { stream: true })
+      buf = (buf + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
       let i
       while ((i = buf.indexOf('\n\n')) >= 0) {
         const block = buf.slice(0, i)
@@ -251,7 +294,10 @@
           const data = line.slice(5).trim()
           t.sseEvents++
           if (t.sseSample.length < SSE_SAMPLE) t.sseSample.push(data.slice(0, 300))
-          if (data === '[DONE]') continue
+          if (data === '[DONE]') {
+            terminal()
+            continue
+          }
           try {
             take(JSON.parse(data))
           } catch {
@@ -260,34 +306,58 @@
         }
       }
     }
-    t.sseEnd ??= 'closed'
-    t.sseText = text
+    return { end, text }
   }
 
   const realFetch = window.fetch
   window.fetch = async function (input, init) {
-    const res = await realFetch.call(this, input, init)
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET')
+    if (method !== 'POST' || !CONVERSATION_URL.test(new URL(url, location.href).pathname + '?')) {
+      return realFetch.call(this, input, init)
+    }
+    // Bind the request before awaiting headers. One submitted prompt can
+    // initiate several requests. Late headers must not open another turn.
+    if (armed || !turn || turn.done) startTurn('conversation request')
+    const t = turn
+    const seq = ++t.requests
+    t.pendingStream = true
+    delete t.failedAt
+    delete t.signals.sse
+    const current = () => turn === t && !t.done && t.requests === seq
+    const ended = failed => {
+      if (!current()) return
+      t.pendingStream = false
+      if (failed) t.failedAt = now()
+    }
+    let res
     try {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      const method = init?.method ?? (input instanceof Request ? input.method : 'GET')
-      if (method === 'POST' && CONVERSATION_URL.test(new URL(url, location.href).pathname + '?')) {
-        // A second request on an open turn means the page moved on without us
-        // seeing the first turn finish; start a fresh one.
-        if (!turn || turn.done || turn.requests > 0) startTurn('conversation request')
-        const t = turn
-        t.requests++
-        log(`#${t.n} conversation stream ${res.status} ${res.headers.get('content-type') ?? ''}`)
-        if (res.body && /event-stream/.test(res.headers.get('content-type') ?? '')) {
-          readSse(res.clone(), t)
-            .then(() => {
-              log(`#${t.n} stream ${t.sseEnd}: ${t.sseEvents} events, rebuilt ${t.sseText.length} chars: ${t.sseText.slice(0, 60).replace(/\n/g, '⏎')}`)
-              if (turn === t) mark('sse')
-            })
-            .catch(err => log(`#${t.n} sse read failed: ${err}`))
-        }
-      }
+      res = await realFetch.call(this, input, init)
     } catch (err) {
-      log(`fetch tap error: ${err}`)
+      ended(true)
+      throw err
+    }
+    try {
+      if (current() && res.ok && res.body && /event-stream/.test(res.headers.get('content-type') ?? '')) {
+        // The final event may precede HTTP EOF by a long time. Continue
+        // draining only the cloned response, leaving the page in control.
+        readSse(res.clone(), t, () => {
+          if (!current()) return
+          ended(false)
+          t.sseEnd = 'closed'
+          mark('sse')
+        })
+          .then(({ end, text }) => {
+            if (!current()) return
+            ended(false)
+            if (t.signals.sse == null) t.sseEnd = end
+            t.sseText = text
+            mark('sse')
+          })
+          .catch(() => ended(true))
+      } else ended(!res.ok)
+    } catch {
+      ended(false)
     }
     return res
   }
@@ -340,9 +410,7 @@
   }
 
   // relay-main.js calls this right before clicking send.
-  const arm = () => {
-    armed = new Set(document.querySelectorAll(SEL.assistant))
-  }
-
-  window.__replyWatch = { SEL, opts, hooks, turns, arm, diagnose, locate, finishTurn }
+  const arm = id => { armed = snapshot(id) }
+  const disarm = () => { armed = null }
+  window.__replyWatch = { SEL, opts, hooks, turns, arm, disarm, generating, inFlight, reconcile: safePoll, diagnose, locate, finishTurn }
 })()

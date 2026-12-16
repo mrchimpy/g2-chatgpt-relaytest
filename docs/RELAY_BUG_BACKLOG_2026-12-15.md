@@ -2,9 +2,11 @@
 
 Reported: 2026-12-15
 
-Status: Open; user-reported observations, not independently reproduced. Priorities are proposed. This document records bugs and acceptance criteria, not implemented fixes.
+All five reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** with plugin 0.6.2. Local browser fixtures reproduced failure modes described below. The exact triggers on the glasses still need field confirmation. Scrolling and reading position (2 and 3) are unchanged.
 
 ## 1. Response completion state desynchronization
+
+**Candidate in 0.6.3.** The relay now observes a new visible answer even if generation starts and ends between polls. The completion event belongs to that send and releases deferred history. Verify several quick replies, sidebar refresh and a long answer on the device.
 
 - Priority: High
 - Frequency: Intermittent; does not occur consistently. Trigger and reproduction rate unknown.
@@ -33,6 +35,8 @@ Status: Open; user-reported observations, not independently reproduced. Prioriti
 
 ## 4. Persistent busy-state lockout
 
+**Candidate in 0.6.3.** The observer and the next-turn check share one test for visible generation controls. Refresh acknowledges a live reply without restarting the page. Check recovery in the same thread after genuine completion or failure. No automatic retry is performed.
+
 - Priority: High
 - Frequency: Intermittent; does not occur consistently. Trigger and reproduction rate unknown.
 - Observed: The relay displays `ChatGPT is still replying, hold to try again.` In the reported instance, refreshing the view and starting a new chat were necessary to clear the issue.
@@ -41,6 +45,8 @@ Status: Open; user-reported observations, not independently reproduced. Prioriti
 - Acceptance: A genuinely finished or failed turn can release a stale busy state and allow a new turn in the existing conversation without duplicate sends; verify across repeated turns and recovery scenarios.
 
 ## 5. Silence causes transcription to stall
+
+**Candidate in 0.6.3.** Fully zero PCM cancels on release. Empty responses, failed requests and timeouts return a retryable error. Late results cannot authorize another recording. Test normal speech, quiet-only input and natural pauses on both sources. There is no silence countdown.
 
 - Priority: High
 - Frequency: Not yet established; reported trigger is recording more than approximately one second of silence.

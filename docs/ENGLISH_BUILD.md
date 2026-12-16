@@ -1,5 +1,25 @@
 # English fork build and install
 
+## Android 0.6.3 trial with plugin 0.6.2
+
+This test build covers reply completion, busy recovery and transcription after silence (backlog items 1, 4 and 5). The glasses package, microphone selection, hold-to-talk, history menu and scrolling are unchanged.
+
+1. Keep the signed-in Live installation. Exit My Relay, tap **Exit** in the active Android companion and close BT Test. Only one companion can own port 8777.
+2. Extract the **g2-relay-trial** artifact and install `g2-relay-trial-0.6.3.apk`. **G2 Relay Trial** uses `com.g2codeterminal.relay.bttrial` and separate storage so a rotating debug certificate cannot overwrite Live.
+3. Open Trial, sign in to the desired ChatGPT account and tap the page once to enable browser audio. Wait for the page connection. With the plugin closed, use **BT off** then **Enable**, grant microphone permission and open My Relay within 90 seconds to pair. Without BT enabled the plugin uses the G2.
+4. For rollback, exit the plugin and Trial, then reopen Live. No Even Hub update is required in either direction.
+
+### Suggested checks on each microphone
+
+- Ask a short question, open Chat history, then ask a follow-up in the same chat. Repeat a few times. Expect one response per release and normal access to history after completion.
+- Ask for a long answer. A genuine reply can pause without freeing the composer. Try Refresh while it streams, then wait for completion and ask a follow-up. The relay should neither abandon the chat nor send a duplicate.
+- Hold for two seconds without speaking and release. Expect a retry hint if the audio is empty. Immediately dictate a real prompt. Try a pause of one to two seconds and another over six seconds between phrases. Release only after finishing. Both phrases should reach one message.
+- Only actual zero samples can be rejected locally. Ordinary room noise goes to the normal transcription service. An explicit empty result ends the wait early. A missing response still has a 20-second deadline. The relay does not infer speech from a volume threshold.
+
+For an intermittent failure, record the Android and plugin versions and the input source. In PowerShell, replace the serial from `adb devices -l` and run `adb -s "SERIAL" logcat -v time -T 1 G2RelayTurn:I G2RelayMic:I "*:S" > G2Relay-0.6.3.txt`. Stop with Ctrl+C. The turn tag records states and counts without conversation text. Use a narrow tag filter when sharing logs.
+
+The browser tests use local Playwright fixtures. Run `node --test android/tests/*.test.cjs` with Playwright and Chromium available. Android builds include `assembleBtTrial` alongside the existing APK targets.
+
 ## Hold to talk with plugin 0.6.2 and Android 0.6.1
 
 If you already use G2 Relay Live 0.6.1, update only the Even Hub plugin. Keep your Android installation, signed-in browser session and Bluetooth pairing. The Android 0.6.1 pairing prompt describes the old automatic start. With plugin 0.6.2, opening My Relay prepares a fresh chat and leaves both microphones off.
