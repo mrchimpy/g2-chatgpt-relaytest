@@ -1,7 +1,7 @@
 name: Build G2 Relay
 on:
   push:
-    branches: [main]
+    branches: [main, trial/companion-0.6.5]
     paths:
       - 'android/**'
       - 'plugin/**'
@@ -65,24 +65,24 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon testDebugUnitTest assembleDebug assembleBtCheck assembleBtLive assembleBtTrial
           mkdir -p ../artifacts
-          cp app/build/outputs/apk/debug/app-debug.apk ../artifacts/g2-relay-0.6.4-en.apk
-          cp app/build/outputs/apk/btLive/*.apk ../artifacts/g2-relay-live-0.6.4.apk
-          cp app/build/outputs/apk/btTrial/*.apk ../artifacts/g2-relay-trial-0.6.4.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../artifacts/g2-relay-0.6.5-en.apk
+          cp app/build/outputs/apk/btLive/*.apk ../artifacts/g2-relay-live-0.6.5.apk
+          cp app/build/outputs/apk/btTrial/*.apk ../artifacts/g2-relay-trial-0.6.5.apk
           cp app/build/outputs/apk/btCheck/*.apk ../artifacts/g2-relay-bt-test-0.6.0.1.apk
       - uses: actions/upload-artifact@v4
         with:
           name: g2-relay-android-en
-          path: artifacts/g2-relay-0.6.4-en.apk
+          path: artifacts/g2-relay-0.6.5-en.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: g2-relay-live
-          path: artifacts/g2-relay-live-0.6.4.apk
+          path: artifacts/g2-relay-live-0.6.5.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: g2-relay-trial
-          path: artifacts/g2-relay-trial-0.6.4.apk
+          path: artifacts/g2-relay-trial-0.6.5.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:

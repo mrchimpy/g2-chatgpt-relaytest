@@ -1,5 +1,14 @@
 # English fork build and install
 
+## Android 0.6.5 trial with plugin 0.6.7
+
+This companion trial addresses bug 8. Keep the existing My Relay plugin and display settings. The companion keeps reading an open response even if the page briefly marks an intermediate message complete. It also checks for the Dictate button while waiting for an earlier dictation to close. If the control stays missing, the hold ends with a retry prompt. The app never resends that recording.
+
+1. Exit My Relay and stop the running Android relay. Install `g2-relay-trial-0.6.5.apk` from the **g2-relay-trial** artifact. A different signing key requires uninstalling the existing Trial first, which clears its local browser session and Bluetooth pairing. Live can stay installed.
+2. On a fresh install, sign in to ChatGPT, tap the page once and reconnect Bluetooth input if needed. Keep hold-to-talk and release-to-send as usual.
+3. Ask for a long, multi-part answer with a distinctive last line. Compare the ending on the glasses and the phone. Try a hold during a pause. It should leave the answer intact. Once the reply finishes, hold again and verify one follow-up in the same chat.
+4. Check a quick answer and a cancelled hold, then exit and reopen. The existing five-second new-chat preparation still applies. If dictation fails, note whether the phone has the last line and whether it shows Stop, Dictate or neither. No conversation text or audio is needed.
+
 ## Android 0.6.4 with plugin 0.6.7
 
 The companion prepares a blank ChatGPT conversation while My Relay is closed. Keep plugin 0.6.7 and your saved display preference. If you already use Android 0.6.4, no reinstall is needed. Hold to talk, release to submit, double-tap to cancel and the Bluetooth controls are unchanged.

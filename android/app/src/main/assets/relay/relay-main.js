@@ -65,10 +65,13 @@
   function findButton(patterns, { among } = {}) {
     const res = patterns.map(p => new RegExp(p, 'i'))
     const avoid = CFG.voiceMode.map(p => new RegExp(p, 'i'))
+    const dictation = patterns === CFG.dictate || patterns === CFG.dictateCancel || patterns === CFG.dictateDone
+    const candidates = among ?? (dictation ? document.querySelectorAll('button, [role="button"]') : buttons())
     for (const re of res) {
-      for (const b of among ?? buttons()) {
+      for (const b of candidates) {
         const l = labelOf(b)
         if (!l || !re.test(l)) continue
+        if (dictation && (b.closest('nav, aside') || !controlVisible(b))) continue
         if (patterns !== CFG.voiceMode && avoid.some(v => v.test(l))) continue
         return b
       }
@@ -132,7 +135,7 @@
   const labelSet = () => new Set(buttons().map(labelOf).filter(Boolean))
   // Use exactly the same visible generation controls as the reply observer.
   const streaming = () => watch.generating()
-  watch.hooks.composerReady = () => !!composer() && visible(findButton(CFG.dictate)) && !findButton(CFG.dictateCancel)
+  watch.hooks.composerReady = () => !!composer() && !!findButton(CFG.dictate) && !findButton(CFG.dictateCancel)
 
   // --- turn state machine --------------------------------------------------
   let phase = 'idle'
@@ -160,11 +163,13 @@
     if (phase !== 'idle' && phase !== 'error') await cancel('new start')
     // The glasses would show this turn under one conversation while it lands
     // in another: send them the page's instead.
-    if ('chat' in msg && !sameChat(msg.chat)) {
+    const wrongChat = () => 'chat' in msg && !sameChat(msg.chat)
+    function resync() {
       log(`start refused: glasses show ${msg.chat ? 'another chat' : 'a new chat'}, page ${chatId() ? 'a chat' : 'a new chat'}`)
       fail('page shows another chat')
       return sendHistory('resync')
     }
+    if (wrongChat()) return resync()
     const id = ++turnId
     const stale = () => id !== turnId
     t0 = performance.now()
@@ -178,24 +183,36 @@
       if (stale()) return
       if (ctx.state !== 'running') return fail('audio not armed: tap the chatgpt.com page once', { ctx: ctx.state })
     }
-    // A dictation left open by an earlier turn (or still "正在启动听写…")
-    // hides the dictate button: cancel it and wait for the button to return.
-    if (!findButton(CFG.dictate)) {
-      const c = await waitFor(() => findButton(CFG.dictateCancel), 3000)
-      if (stale()) return
-      if (c) {
-        press(c)
-        log(`closed a leftover dictation ("${labelOf(c)}")`)
-      }
+    // Watch for Dictate and Cancel together. A returning Dictate button
+    // should not cost a three-second wait for a nonexistent Cancel button.
+    const unavailable = 'Dictation unavailable. Check the phone and hold to retry.'
+    const interrupted = () => {
+      if (stale()) return true
+      if (wrongChat()) resync()
+      else if (streaming()) fail('reply still in progress')
+      else return false
+      return true
     }
-    const btn = await waitFor(() => stale() || findButton(CFG.dictate), 3000)
-    if (stale()) return
-    if (!btn) return fail('dictation button not found', { buttons: [...labelSet()].slice(0, 40) })
+    let cancelledLeftover = false
+    const ready = await waitFor(() => {
+      if (interrupted() || findButton(CFG.dictate)) return true
+      const c = !cancelledLeftover && findButton(CFG.dictateCancel)
+      if (c) {
+        cancelledLeftover = true
+        press(c)
+        log('closed a leftover dictation')
+      }
+      return false
+    }, 6000)
+    if (interrupted()) return
+    if (!ready) return fail(unavailable)
     // chatgpt.com keeps unsent drafts, e.g. a transcript from a failed turn;
     // the glasses cannot see it, so it must not ride along with this one.
     const cleared = await emptyComposer('before dictation')
-    if (stale()) return
+    if (interrupted()) return
     if (!cleared) return fail('composer not empty')
+    const btn = findButton(CFG.dictate)
+    if (!btn) return fail(unavailable)
     before = { text: composerText(), labels: labelSet() }
     press(btn)
     log(`clicked "${labelOf(btn)}"`)
@@ -506,22 +523,21 @@
     ].find(visible)
   }
   // Fixed-position mobile controls can have no offsetParent even when visible.
-  // Keep this check local to the sidebar; dictation/send detection is unchanged.
-  function sidebarVisible(el) {
+  function controlVisible(el) {
     if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true' || !shown(el)) return false
     if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false
     const style = getComputedStyle(el)
     const rect = el.getBoundingClientRect()
     // Closed drawers can remain laid out beyond the left/right edge. Keep
     // below-fold links, though: the history list itself is scrollable.
-    return style.visibility !== 'hidden' && style.visibility !== 'collapse' &&
+    return style.visibility !== 'hidden' && style.visibility !== 'collapse' && style.opacity !== '0' &&
       rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.left < innerWidth
   }
   function sidebarButton(testid, labels) {
     const ids = [testid, `mobile-${testid}`, testid.replace('-sidebar-', '-sidebar-mobile-')]
     const selector = [...ids.map(id => `[data-testid="${id}"]`), 'button', '[role="button"]'].join(', ')
     const candidates = [...document.querySelectorAll(selector)].filter(e => {
-      if (!sidebarVisible(e)) return false
+      if (!controlVisible(e)) return false
       const rect = e.getBoundingClientRect()
       return rect.bottom > 0 && rect.top < innerHeight
     })
@@ -684,7 +700,7 @@
     const seen = new Map()
     for (const a of document.querySelectorAll('a[href*="/c/"]')) {
       if (!a.closest('nav, aside, #history')) continue
-      if (onlyVisible && !sidebarVisible(a)) continue
+      if (onlyVisible && !controlVisible(a)) continue
       const id = a.getAttribute('href').match(/\/c\/([\w-]+)/)?.[1]
       if (!id || seen.has(id)) continue
       const title = a.innerText.split('\n').map(l => l.trim()).find(Boolean) ?? a.getAttribute('aria-label') ?? ''
@@ -804,6 +820,8 @@
       case 'stop':
         return stop().catch(err => fail(String(err)))
       case 'cancel':
+        // A late cancel from a rejected hold cannot own a submitted reply.
+        if (phase === 'sending' || phase === 'replying') return
         return cancel()
       case 'clear':
         // Empties the composer (after a dry run with autoSend off).

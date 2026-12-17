@@ -32,6 +32,7 @@
   }
   const SSE_SAMPLE = 40 // raw events kept per turn, for learning the stream format
   const COMPLETE_GRACE_MS = 300 // let the last DOM update land after turn-state flips
+  const COMPOSER_GRACE_MS = 12000 // fallback for layouts without a recognizable Dictate button
   const opts = { logButtons: false } // __replyWatch.opts.logButtons = true to log every button label change
   // relay-main.js sets these to forward the reply to the glasses.
   const hooks = { onStart: null, onUpdate: null, onDone: null, composerReady: null }
@@ -126,32 +127,39 @@
 
   const inFlight = t => t.pendingStream || t.state === 'in_progress'
 
-  // A quiet period alone cannot tell a completed answer from a long tool
-  // call. A live Stop button vetoes every passive completion signal.
-  function checkDone(stopping) {
+  // A single message can say "complete" during a longer, multi-step turn.
+  // Keep the same relay ID until the stream ends, even across a Stop gap.
+  function checkDone(stopping, el) {
     const s = turn.signals
-    if (stopping) return
+    if (stopping || turn.pendingStream) return
     const elapsed = now() - turn.t0
-    const stillFor = now() - turn.lastChangeAt
-    if (s.complete != null && stillFor >= COMPLETE_GRACE_MS && elapsed - s.complete >= COMPLETE_GRACE_MS) return finishTurn('complete')
     if (!turn.text) {
       if (turn.failedAt != null && now() - turn.failedAt >= STABLE_MS) finishTurn('request failed')
       else if (s.stop != null && elapsed - s.stop >= 15000) finishTurn('stopped without text')
       return
     }
-    if (stillFor < STABLE_MS) return
-    mark('stable')
-    if (turn.pendingStream) return
+    if (!el) return // the page may be replacing the partial answer
+    // Let the DOM catch up even when "complete" preceded the terminal event.
+    const stillFor = elapsed - Math.max(turn.lastChangeAt - turn.t0, s.stop ?? 0, s.sse ?? 0)
+    if (stillFor < COMPLETE_GRACE_MS) return
+    const complete = s.complete != null && elapsed - s.complete >= COMPLETE_GRACE_MS
+    if (!complete && stillFor < STABLE_MS) return
     const stopped = s.stop != null && elapsed - s.stop >= (turn.state === 'in_progress' ? STABLE_MS : COMPLETE_GRACE_MS)
     const closed = s.sse != null && turn.sseEnd === 'closed'
     const ready = hooks.composerReady?.()
+    // Without a tracked stream, a disappearing Stop button and a missing
+    // composer can be the gap between two parts of the same answer. Bound
+    // the wait so a changed button label cannot permanently block the HUD.
+    if (!ready && stillFor < (closed ? STABLE_MS : COMPOSER_GRACE_MS)) return
+    if (complete) return finishTurn('complete')
+    mark('stable')
     // A frozen state attribute requires independent end-of-turn evidence.
     if (s.actions != null && (stopped || closed) && (ready || turn.state !== 'in_progress')) return finishTurn('actions + generation ended')
     if (closed && stopped) return finishTurn('stop + stream closed')
     if (stillFor >= 5000 && ready && (stopped || s.actions != null || closed)) return finishTurn('composer ready')
     if (turn.state === 'in_progress') return
     // Some layouts expose just a visible answer and an available composer.
-    if (stillFor >= 12000 && ready && turn.el?.isConnected) finishTurn('settled answer + composer ready')
+    if (stillFor >= COMPOSER_GRACE_MS && ready && turn.el?.isConnected) finishTurn('settled answer + composer ready')
   }
 
   function finishTurn(reason) {
@@ -235,7 +243,7 @@
       turn.lastBeat = now()
       log(`#${turn.n} waiting ${Math.round((now() - turn.t0) / 1000)} s: ${JSON.stringify(selectorCounts())}, reply ${el ? `${turn.text.length} chars` : 'not found'}`)
     }
-    checkDone(stopVisible)
+    checkDone(stopVisible, el)
   }
 
   // Passive copy of the page's own response stream (Response.clone()).

@@ -102,7 +102,8 @@ All eight reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** wi
 
 ## 8. Intermittent “Dictation button not found” after a truncated reply
 
-- **Status** Open. Reported 2026-12-17. No independent reproduction yet.
+- **Status** Open. Reported 2026-12-17. Android 0.6.5 is a candidate fix pending device confirmation.
+- **Local reproduction** With the original 0.6.4 scripts, a simulated page marked an intermediate answer complete and temporarily hid Stop and Dictate while the response stream remained open. The relay finalized the partial text, then the next hold failed to find Dictate. The same simulation with the trial scripts delivered the full reply once and accepted the next hold. The cause on the original device remains unconfirmed.
 - **Priority** High (proposed because the failure blocks voice input).
 - **Observed** Dictation fails intermittently. In one reported occurrence, an assistant reply cut off prematurely. When the user tried to dictate again, the glasses displayed `dictation button not found. Check login or page changes.`
 - **Unknowns** It is unclear whether the reply also ended early in the companion browser, whether the cutoff precedes other failures, or how the user recovered. The sequence alone does not establish a shared cause.
@@ -111,7 +112,7 @@ All eight reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** wi
 
 ### Investigation and validation
 
-- In [the companion's dictation startup path](../android/app/src/main/assets/relay/relay-main.js#L150-L204), a detected live reply takes a separate busy path. The reported error occurs when the final lookup for the Dictate button times out before the relay can click it. [The plugin adds the login and page-change suggestion](../plugin/src/main.ts#L748). This message alone does not establish a login failure, a page change or an audio routing problem.
+- In [0.6.4 dictation startup](https://github.com/mrchimpy/g2-chatgpt-relaytest/blob/f9ff7c64c69dfd73a50846445a0767396bac8122/android/app/src/main/assets/relay/relay-main.js#L150-L204), a detected live reply takes a separate busy path. The reported error occurs when the final lookup for the Dictate button times out before the relay can click it. [The plugin adds the login and page-change suggestion](../plugin/src/main.ts#L748). This message alone does not establish a login failure, a page change or an audio routing problem.
 - Compare a normal reply with one that pauses or ends early. At the next hold, check whether the browser has more reply text than the glasses, whether Stop generating or Dictate is visible, and when the relay marked the prior turn complete. Capture only timings, text lengths and control states.
 - **Acceptance** Verify on the G2 that completed replies match the browser, an active response survives a follow-up hold, and dictation works once the button returns. A temporarily missing control should allow a clean retry without restarting the plugin, abandoning the thread or sending twice.
 

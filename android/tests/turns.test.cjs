@@ -421,6 +421,172 @@ test('4: a pending response stream protects long tool calls even when the stop c
   assert.deepEqual((await f.read()).done.map(e => e.text), ['Last part'])
 })
 
+test('8: a complete marker cannot end an open stream or lose the final text during a hold', async t => {
+  const f = await fixture(t)
+  await f.record({ reply: 'open' })
+  await f.page.evaluate(async () => {
+    await fetch('/backend-api/f/conversation', { method: 'POST' })
+    window.generating = stopButton()
+    window.answer = assistant('in_progress', 'First half', true)
+    document.querySelector('#mic').hidden = true
+    post('get-history')
+  })
+  await f.advance(400)
+  await f.page.evaluate(() => {
+    generating.remove()
+    answer.dataset.talvtTurnState = 'complete'
+  })
+  await f.advance(1200)
+  await f.begin()
+  await f.advance(6700)
+  const paused = await f.read()
+  assert.deepEqual(paused.done, [])
+  assert.equal(paused.phase, 'replying')
+  assert.deepEqual(paused.histories, [])
+  assert.deepEqual(paused.errors, ['reply still in progress'])
+  assert.deepEqual(paused.calls, ['listen', 'upload', 'send'])
+  await f.page.evaluate(() => {
+    post('cancel') // late release of a rejected hold cannot discard the previous answer
+    document.querySelector('#mic').hidden = false
+    finalEvent()
+  })
+  await f.advance(200)
+  await f.page.evaluate(() => { answer.querySelector('.markdown').textContent = 'First half and the ending' })
+  await f.advance(1500)
+  const end = await f.read()
+  assert.deepEqual(end.done.map(e => e.text), ['First half and the ending'])
+  assert.equal(end.histories.at(-1)?.turns.at(-1).reply, 'First half and the ending')
+  await f.begin()
+  await f.page.evaluate(() => finishStream())
+  await f.advance(300)
+  const next = await f.read()
+  assert.equal(next.phase, 'listening')
+  assert.deepEqual(next.calls, ['listen', 'upload', 'send', 'listen'])
+  assert.equal(next.chat, '/c/room')
+})
+
+test('8: a reply without a tracked stream waits through a temporary composer gap', async t => {
+  const f = await fixture(t)
+  await f.record()
+  await f.page.evaluate(() => {
+    window.generating = stopButton()
+    assistant('complete', 'First half', true)
+    document.querySelector('#mic').disabled = true
+  })
+  await f.advance(400)
+  await f.page.evaluate(() => generating.remove())
+  await f.advance(3000)
+  assert.deepEqual((await f.read()).done, [])
+  await f.page.evaluate(() => {
+    document.querySelector('.markdown').textContent = 'Whole answer'
+    document.querySelector('#mic').disabled = false
+  })
+  await f.advance(700)
+  assert.deepEqual((await f.read()).done.map(e => e.text), ['Whole answer'])
+  await f.begin()
+  assert.equal((await f.read()).phase, 'listening')
+})
+
+test('8: a returning mobile Dictate control is used immediately and only once', async t => {
+  const f = await fixture(t)
+  await f.page.evaluate(() => {
+    const mic = document.querySelector('#mic')
+    mic.hidden = true
+    mic.style.position = 'fixed'
+    for (const attrs of ['disabled', 'aria-disabled="true"', 'inert', 'style="visibility:hidden"', 'aria-hidden="true"']) {
+      document.body.insertAdjacentHTML('afterbegin', '<button aria-label="Dictate" ' + attrs + '>Old</button>')
+    }
+    document.body.insertAdjacentHTML('afterbegin', '<button aria-label="Voice mode">Voice</button>')
+    document.querySelectorAll('button:not([id])').forEach(b => { b.onclick = () => calls.push('wrong') })
+    setTimeout(() => { mic.hidden = false }, 400)
+  })
+  await f.begin()
+  await f.advance(500)
+  const r = await f.read()
+  assert.equal(r.phase, 'listening')
+  assert.deepEqual(r.calls, ['listen'])
+})
+
+test('8: a renewed generation while waiting for Dictate refuses the hold without clicking', async t => {
+  const f = await fixture(t)
+  await f.page.evaluate(() => { document.querySelector('#mic').hidden = true })
+  await f.begin()
+  await f.page.evaluate(() => {
+    window.generating = stopButton()
+    document.querySelector('#mic').hidden = false
+  })
+  await f.advance(3500)
+  const r = await f.read()
+  assert.deepEqual(r.calls, [])
+  assert.deepEqual(r.errors, ['reply still in progress'])
+  assert.equal(r.live, false)
+  await f.page.evaluate(() => generating.remove())
+  await f.begin()
+  assert.equal((await f.read()).phase, 'listening')
+})
+
+test('8: missing Dictate is bounded, cancellation is final and a later hold retries cleanly', async t => {
+  const f = await fixture(t)
+  await f.page.evaluate(() => { document.querySelector('#mic').hidden = true })
+  await f.begin()
+  await f.advance(6500)
+  const failed = await f.read()
+  assert.equal(failed.phase, 'error')
+  assert.match(failed.errors.at(-1), /dictation unavailable.*retry/i)
+  assert.equal(failed.live, false)
+  await f.begin()
+  await f.page.evaluate(() => post('cancel'))
+  await f.page.evaluate(() => { document.querySelector('#mic').hidden = false })
+  await f.advance(6600)
+  assert.deepEqual((await f.read()).calls, [])
+  await f.begin()
+  assert.deepEqual((await f.read()).calls, ['listen'])
+})
+
+test('8: a missing control cannot suppress a finished answer indefinitely', async t => {
+  const f = await fixture(t)
+  await f.record()
+  await f.page.evaluate(() => {
+    document.querySelector('#mic').hidden = true
+    assistant('complete', 'Final despite missing Dictate')
+  })
+  await f.advance(12700)
+  assert.deepEqual((await f.read()).done.map(e => e.text), ['Final despite missing Dictate'])
+  await f.page.evaluate(() => { document.querySelector('#mic').hidden = false })
+  await f.begin()
+  assert.equal((await f.read()).phase, 'listening')
+})
+
+test('8: navigation during a pending hold cannot click or clear the new conversation', async t => {
+  const f = await fixture(t)
+  await f.page.evaluate(() => { document.querySelector('#mic').hidden = true })
+  await f.begin()
+  await f.page.evaluate(() => {
+    history.pushState(null, '', '/c/other')
+    document.querySelector('#prompt-textarea').value = 'Unsaved phone draft'
+    document.querySelector('#mic').hidden = false
+  })
+  await f.advance(3500)
+  const r = await f.read()
+  assert.deepEqual(r.calls, [])
+  assert.deepEqual(r.errors, ['page shows another chat'])
+  assert.equal(r.live, false)
+  assert.equal(await f.page.inputValue('#prompt-textarea'), 'Unsaved phone draft')
+})
+
+test('8: a leftover recording is cancelled once before starting a fresh hold', async t => {
+  const f = await fixture(t)
+  await f.page.evaluate(() => {
+    document.querySelector('#mic').hidden = true
+    document.querySelector('#cancel').hidden = false
+  })
+  await f.begin()
+  await f.advance(400)
+  const r = await f.read()
+  assert.equal(r.phase, 'listening')
+  assert.deepEqual(r.calls, ['cancel', 'listen'])
+})
+
 test('1: no turn attribute or action controls still recovers with a stable answer and ready composer', async t => {
   const f = await fixture(t)
   await f.record()
