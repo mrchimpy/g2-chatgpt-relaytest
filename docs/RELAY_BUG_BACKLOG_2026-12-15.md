@@ -1,8 +1,8 @@
 # G2 ChatGPT Relay — Bug backlog
 
-Reported: 2026-12-15
+Bugs 1–7 were reported on 2026-12-15. Bug 8 was reported on 2026-12-17.
 
-All seven reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** with plugin 0.6.2. Local browser fixtures reproduced failure modes described below. The exact triggers on the glasses still need field confirmation. Scrolling and reading position (2 and 3) are unchanged. Bug 6 is a newly reported thread synchronization issue, and bug 7 is a newly reported dictation failure with a suspected Bluetooth routing association; applicability of the trial to either is unverified.
+All eight reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** with plugin 0.6.2. Local browser fixtures reproduced failure modes described below. The exact triggers on the glasses still need field confirmation. Scrolling and reading position (2 and 3) are unchanged. Bug 6 concerns thread synchronization. Bug 7 concerns a possible Bluetooth input conflict. Bug 8 records a missing Dictate button after a reply cut off. The effect of the trial on bugs 6–8 is unknown.
 
 ## 1. Response completion state desynchronization
 
@@ -100,8 +100,23 @@ All seven reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** wi
 - Potential relationship to bug 5: both may involve audio capture or transcription lifecycle recovery, but no shared cause has been demonstrated. In particular, the reporter did not state that this incident displayed the `Transcribing` state or followed silence.
 - Acceptance: Normal speech transcribes with each supported source; a route change either preserves a valid recording or fails cleanly and permits another attempt. With two devices connected, the selected input remains usable or the user receives a clear recoverable error. Confirm on-device before closing.
 
+## 8. Intermittent “Dictation button not found” after a truncated reply
+
+- **Status** Open. Reported 2026-12-17. No independent reproduction yet.
+- **Priority** High (proposed because the failure blocks voice input).
+- **Observed** Dictation fails intermittently. In one reported occurrence, an assistant reply cut off prematurely. When the user tried to dictate again, the glasses displayed `dictation button not found. Check login or page changes.`
+- **Unknowns** It is unclear whether the reply also ended early in the companion browser, whether the cutoff precedes other failures, or how the user recovered. The sequence alone does not establish a shared cause.
+- **Expected** The user can page through the full reply on the glasses. If generation is still active, the relay indicates that it is busy. Once the composer is ready, the next hold starts dictation in the same conversation.
+- **Reference builds** Android companion 0.6.4 and plugin 0.6.7 on `main` at `f9ff7c64c69d`. The installed versions and microphone route at the time of failure are unconfirmed.
+
+### Investigation and validation
+
+- In [the companion's dictation startup path](../android/app/src/main/assets/relay/relay-main.js#L150-L204), a detected live reply takes a separate busy path. The reported error occurs when the final lookup for the Dictate button times out before the relay can click it. [The plugin adds the login and page-change suggestion](../plugin/src/main.ts#L748). This message alone does not establish a login failure, a page change or an audio routing problem.
+- Compare a normal reply with one that pauses or ends early. At the next hold, check whether the browser has more reply text than the glasses, whether Stop generating or Dictate is visible, and when the relay marked the prior turn complete. Capture only timings, text lengths and control states.
+- **Acceptance** Verify on the G2 that completed replies match the browser, an active response survives a follow-up hold, and dictation works once the button returns. A temporarily missing control should allow a clean retry without restarting the plugin, abandoning the thread or sending twice.
+
 ## Cross-cutting investigation
 
-Bugs 1 and 4 may share a response-lifecycle defect; this is a hypothesis, not a verified root cause. Bugs 2 and 3 concern rendering and navigation state. Bug 5 concerns the recording-to-transcription lifecycle; its relationship to other busy-state defects is unverified. Bug 6 concerns missing follow-on messages and may intersect with history delivery and the response lifecycle, but no shared cause with bugs 1 or 4 has been verified. Bug 7 may intersect with bug 5 at the audio capture/transcription lifecycle, but the relationship is unverified. Keep all seven reports distinct until evidence supports consolidation.
+Bugs 1 and 4 may share a response-lifecycle defect; this is a hypothesis, not a verified root cause. Bugs 2 and 3 concern rendering and navigation state. Bug 5 concerns the recording-to-transcription lifecycle; its relationship to other busy-state defects is unverified. Bug 6 concerns missing follow-on messages and may intersect with history delivery and the response lifecycle, but no shared cause with bugs 1 or 4 has been verified. Bug 7 may intersect with bug 5 at the audio capture/transcription lifecycle, but the relationship is unverified. For bug 8, compare reply completion (1 and 4) and missing content (6) with the availability of the Dictate button. No Bluetooth conflict was reported for bug 8. Keep all eight reports distinct until evidence supports consolidation.
 
 For intermittent reports, capture sanitized timestamps, state transitions, relevant version identifiers, and whether response completion and history refresh were observed. Avoid logging conversation text or credentials. Record successful as well as failing attempts; exact reproduction steps and frequency remain to be established.
