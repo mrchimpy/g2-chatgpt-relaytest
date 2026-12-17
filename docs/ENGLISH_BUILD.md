@@ -1,5 +1,27 @@
 # English fork build and install
 
+## Android 0.6.4 with plugin 0.6.7
+
+The companion prepares a blank ChatGPT conversation while My Relay is closed. Keep plugin 0.6.7 and your saved display preference. If you already use Android 0.6.4, no reinstall is needed. Hold to talk, release to submit, double-tap to cancel and the Bluetooth controls are unchanged.
+
+### Installing the Android trial
+
+1. Close My Relay on the glasses. Tap **Exit** in any running Android relay so only one companion uses port 8777.
+2. Download **g2-relay-trial** from the GitHub Actions run. Extract the ZIP and install `g2-relay-trial-0.6.4.apk` on an arm64 phone. This is **G2 Relay Trial** (`com.g2codeterminal.relay.bttrial`). If the certificate differs from your installed Trial, Android will reject an in-place update. Uninstalling Trial clears its browser session and pairing. Live has separate storage and can stay installed.
+3. On a fresh install, open Trial, sign in to ChatGPT, tap the page once to enable browser audio and wait for the page connection. To use earbuds, choose **BT off**, then **Enable**, grant microphone access and open My Relay within 90 seconds. Confirm **BT on**.
+
+### What to expect
+
+- After the last chat plugin disconnects, the companion waits five seconds before opening a new conversation. A reconnect from the same launch during that interval keeps the existing conversation. A different launch can start preparation immediately and share any navigation already underway.
+- Submitted turns finish first. A disconnected hold without a release is canceled. A long connection outage can look like an exit. Earlier conversations remain in Chat history.
+- A blank page needs no click. The background operation leaves a new phone-side draft or a different conversation alone. If the companion restarted or preparation failed, the existing plugin uses its usual history response to request a fresh chat when needed. There is no extra readiness request. Cached text on the glasses can briefly appear before synchronization.
+
+### Device checks
+
+1. Ask a question, wait for the answer, then exit only the glasses plugin. Watch the phone for a blank chat after about five seconds plus navigation time. Reopen and confirm the HUD is ready for a hold. Confirm the previous thread remains in Chat history.
+2. Repeat and relaunch immediately. Expect a single fresh chat with no second reset after five seconds. Ask a follow-up while staying in the plugin and confirm the thread stays open.
+3. Exit during a longer answer. Confirm it finishes in the original chat before the companion returns to a blank one. Repeat the normal exit with the phone locked to check background behavior.
+
 ## Plugin 0.6.7 private trial · Directional bounce and full-page swipes
 
 Update the glasses plugin only. Keep Android 0.6.4, your signed-in session, Bluetooth pairing and saved display preference. The text moves briefly in response to each swipe. The native font, horizontal margins and line wrapping stay the same as in 0.6.6. The first row sits 4 px closer to the header.

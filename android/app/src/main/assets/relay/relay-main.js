@@ -146,6 +146,7 @@
   // page when that happens drops out quietly: a double tap reaches us as a
   // start followed half a second later by a cancel, while the start waits.
   let turnId = 0
+  let releasedDuringStart = null
   async function start(msg = {}) {
     const requested = turnId
     await pendingNav
@@ -218,7 +219,10 @@
   async function stop() {
     const id = turnId
     const stale = () => id !== turnId
-    if (phase === 'starting') await waitFor(() => stale() || phase !== 'starting', 4000)
+    if (phase === 'starting') {
+      releasedDuringStart = id
+      await waitFor(() => stale() || phase !== 'starting', 4000)
+    }
     if (stale()) return
     if (phase === 'starting') return fail('Dictation did not start. Hold to retry.')
     if (phase !== 'listening') return log('stop ignored in phase ' + phase)
@@ -267,6 +271,7 @@
     toBridge({ t: 'transcript', text, at: at(), transcribeMs: transcribed.ms })
     if (!CFG.autoSend) {
       phase = 'idle'
+      payHistory()
       return status('ready to send (autoSend off)')
     }
     const send = await waitFor(() => {
@@ -364,6 +369,12 @@
   watch.hooks.onDone = (turn, reason) => {
     if (!ownsReply(turn)) return
     if (!turn.text) return fail('No reply text received. Check this chat on the phone.')
+    // A fast first answer can get its URL and finish between the one-second
+    // path checks. Pin this job to that URL, not to a later phone navigation.
+    if (preparation?.creating && chatId() && !/\/c\//.test(lastPath)) {
+      preparation.path = location.pathname
+      preparation.creating = false
+    }
     clearTimeout(pendingTimer)
     toBridge({ t: 'reply', n: turn.n, text: replyText(turn), done: true, reason, chat: chatId(), at: at() })
     phase = 'idle'
@@ -422,6 +433,7 @@
   const sameChat = want => chatId() === want || (want === null && chatId() === createdChat)
   let owedHistory = null
   function payHistory() {
+    if (preparation) return resumePreparation()
     if (!owedHistory) return
     const why = owedHistory
     owedHistory = null
@@ -429,6 +441,7 @@
     void settledHistory(why)
   }
   function sendHistory(why, refreshSnapshot = false) {
+    if (preparation) return // only publish the result of the shared navigation
     // Mid-turn the DOM holds a half-written reply; the glasses already have it.
     // It goes out when the turn ends instead (see payHistory).
     if (!refreshSnapshot && phase !== 'idle' && phase !== 'error') {
@@ -446,10 +459,12 @@
   // moment later: wait until the text stops changing, and a little longer
   // while some reply is still empty (it may really be, e.g. an image).
   async function settledHistory(why) {
+    const epoch = historyEpoch
     const requested = turnId
     let last = '', same = 0
     for (let i = 0; i < 20 && same < 3; i++) {
       await sleep(300)
+      if (epoch !== historyEpoch) return
       const turns = readHistory()
       const sig = `${turns.length}:${turns.reduce((n, t) => n + t.user.length + t.reply.length, 0)}`
       same = sig === last ? same + 1 : 0
@@ -467,7 +482,7 @@
       await sleep(2500)
       if (failed !== turnId) return
     }
-    sendHistory(why)
+    if (epoch === historyEpoch) sendHistory(why)
   }
   let lastPath = location.pathname
   let glassesOn = false
@@ -556,27 +571,112 @@
   async function navigation(fn) {
     navigating = true
     try {
-      await fn()
+      return await fn()
     } finally {
       navigating = false
       lastPath = location.pathname
+      resumePreparation()
     }
   }
 
   let pendingNav = null
-  async function newChat() {
-    if (phase !== 'idle' && phase !== 'error') await cancel('new chat')
-    const { el } = await inSidebar(newChatButton)
+  let historyEpoch = 0
+  let preparation = null
+  const EXIT_GRACE_MS = 5000
+  const blankChat = () => chatId() === null && readHistory().length === 0
+
+  function forgetPreparation() {
+    if (!preparation) return
+    clearTimeout(preparation.timer)
+    historyEpoch++
+    preparation = null
+  }
+
+  // Only a transition from at least one chat plugin to none counts. The
+  // broker also sends peer notices on page and debug socket changes.
+  function peer(msg) {
+    if (glassesOn === !!msg.glasses) return
+    glassesOn = !!msg.glasses
+    if (!glassesOn) {
+      historyEpoch++ // discard snapshots still settling for the previous HUD
+      owedHistory = null
+      if (preparation) return
+      const holding = (phase === 'listening' || phase === 'starting') && releasedDuringStart !== turnId
+      const job = preparation = {
+        path: location.pathname,
+        // A first submitted prompt can acquire its conversation ID after exit.
+        creating: !chatId() && !holding && phase !== 'idle' && phase !== 'error',
+        running: false,
+      }
+      job.timer = setTimeout(() => {
+        if (preparation !== job) return
+        job.timer = null
+        resumePreparation()
+      }, EXIT_GRACE_MS)
+      // A dropped hold cannot resume its audio or authorize submission.
+      if (holding) void cancel('plugin disconnected')
+      return
+    }
+    if (preparation?.timer != null) {
+      if (msg.sameLaunch) forgetPreparation()
+      else {
+        clearTimeout(preparation.timer)
+        preparation.timer = null // a deliberate relaunch skips the grace period
+      }
+    }
+    if (preparation) return resumePreparation()
+    void settledHistory('glasses connected')
+  }
+
+  // Called on expiry, a new launch, navigation completion, or a terminal
+  // turn event. Never interrupt a submitted turn or poll it from startup.
+  function resumePreparation() {
+    const job = preparation
+    if (!job || job.timer != null || job.running || navigating) return
+    if (phase !== 'idle' && phase !== 'error') return
+    job.running = true
+    pendingNav = navigation(() => newChat(job)).catch(() => {
+      log('background new chat failed, keeping launch fallback')
+      return false
+    }).then(ready => {
+      if (preparation !== job) return
+      preparation = null
+      if (ready) sendHistory('new-chat')
+      // The unmodified plugin already handles a nonblank history at launch.
+      // A background failure must not put the next HUD into an error state.
+      else if (glassesOn) void settledHistory('glasses connected')
+    })
+  }
+
+  async function newChat(job = null) {
+    if (!job && phase !== 'idle' && phase !== 'error') await cancel('new chat')
+    const safe = () => !job || (job === preparation && !streaming() && !composerText() &&
+      (location.pathname === job.path || (job.creating && chatId() && chatId() === createdChat)))
+    if (!safe()) return false
+    if (job && blankChat()) {
+      createdChat = null
+      return true
+    }
+    const { el, opened } = await inSidebar(newChatButton, safe)
+    if (job && (!el || !safe())) {
+      if (opened && job === preparation) closeSidebar()
+      return false
+    }
     if (!el) return fail('new chat button not found')
     press(el)
     log(`new chat: clicked "${labelOf(el)}"`)
-    if (!(await waitFor(() => chatId() === null && readHistory().length === 0, 4000))) {
+    if (!(await waitFor(blankChat, 4000))) {
+      if (job) {
+        if (opened && job === preparation && sidebarButton('close-sidebar-button', CLOSE_SIDEBAR)) closeSidebar()
+        return false
+      }
       fail('new chat did not open')
       return sendHistory('resync') // the glasses cleared their view; show what is really open
     }
     createdChat = null
     lastPath = location.pathname
     await settledHistory('new-chat')
+    return blankChat()
   }
 
   // The sidebar's conversation links, newest first, one per conversation.
@@ -720,21 +820,28 @@
         log('config updated', msg.cfg)
         return toBridge({ t: 'config-ok', cfg: CFG })
       case 'get-history':
-        return void settledHistory('asked')
+        if (!preparation) void settledHistory('asked')
+        return
       case 'list-chats':
         return listChats().catch(err => fail(String(err)))
       case 'open-chat':
+        forgetPreparation()
         return (pendingNav = navigation(() => openChat(String(msg.id))).catch(err => fail(String(err))))
       case 'new-chat':
-        return (pendingNav = navigation(newChat).catch(err => fail(String(err))))
+        if (preparation) return pendingNav
+        return (pendingNav = navigation(() => newChat()).catch(err => fail(String(err))))
       case 'refresh':
+        forgetPreparation()
         return (pendingNav = navigation(refresh).catch(err => fail(String(err))))
       case 'peer':
         log(`peers: glasses ${msg.glasses ? 'on' : 'off'}`)
-        if (msg.glasses && !glassesOn) void settledHistory('glasses connected')
-        glassesOn = !!msg.glasses
-        return
+        return peer(msg)
       case 'bridge':
+        if (msg.s.startsWith('closed') || msg.s.startsWith('background disconnected')) {
+          glassesOn = false
+          historyEpoch++
+          forgetPreparation()
+        }
         return log(`bridge ${msg.s}`)
     }
   })

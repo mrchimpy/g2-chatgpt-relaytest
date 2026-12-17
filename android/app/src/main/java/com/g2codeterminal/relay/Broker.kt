@@ -41,6 +41,7 @@ class Broker internal constructor(
     private val checkOnlyStatus: ((ready: Boolean, headset: Boolean?) -> Unit)? = null,
 ) : WebSocketServer(InetSocketAddress(LOOPBACK, port)) {
     private val roles = ConcurrentHashMap<WebSocket, String>()
+    private val launches = ChatLaunches<WebSocket>()
     // Test sockets never enter roles, so they cannot talk to the browser,
     // receive history, cause peer events or inject audio into any turn.
     private val checks = ConcurrentHashMap<WebSocket, WeakReference<PhoneCheck>>()
@@ -63,8 +64,7 @@ class Broker internal constructor(
         val useBt = authorized && request.headset != null
         if (useBt) live?.select(conn, requireNotNull(request.headset), request.launch)
         Log.i(MIC_TAG, "plugin paired=$authorized chat=${if (useBt) "BT" else "G2"}")
-        roles[conn] = "glasses"
-        peers()
+        join(conn, "glasses", request.launch)
     }
 
     // Audio of the current turn, from glasses "start" to "stop".
@@ -90,9 +90,9 @@ class Broker internal constructor(
             return
         }
         val origin = handshake.getFieldValue("Origin")
+        val uri = Uri.parse(handshake.resourceDescriptor)
+        val launch = uri.getQueryParameter("launch")?.takeIf { it.matches(Regex("[a-f0-9]{32}")) }
         if (role == "glasses" && Build.VERSION.SDK_INT >= 31) {
-            val uri = Uri.parse(handshake.resourceDescriptor)
-            val launch = uri.getQueryParameter("launch")?.takeIf { it.matches(Regex("[a-f0-9]{32}")) }
             val local = origin.matches(Regex("https?://(127[.]0[.]0[.]1|localhost)(:[0-9]+)?"))
             val decision = PhoneCheck.sessions.open(launch, uri.getQueryParameter("resume") == "1", local)
             when (decision.mode) {
@@ -150,19 +150,32 @@ class Broker internal constructor(
             conn.close(CloseFrame.POLICY_VALIDATION, "not this app's extension")
             return
         }
-        roles[conn] = role
+        join(conn, role, launch)
         Log.i(TAG, "$role connected, origin ${origin.ifEmpty { "-" }}")
-        peers()
+    }
+
+    // Serialize role changes with the notices they generate, including BT proof
+    // completion. Diagnostic and rejected sockets never enter this lifecycle.
+    @Synchronized private fun join(conn: WebSocket, role: String, launch: String?) {
+        if (!conn.isOpen) return
+        val resumed = role == "glasses" && launches.join(conn, launch)
+        roles[conn] = role
+        peers(resumed)
     }
 
     override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
         pending.remove(conn)
         live?.disconnected(conn)
         checks.remove(conn)?.get()?.cancel()
-        val role = roles.remove(conn) ?: return
-        Log.i(TAG, "$role disconnected ($code $reason)")
-        if (role == "glasses") turnEnd()
-        peers()
+        synchronized(this) {
+            val role = roles.remove(conn) ?: return
+            Log.i(TAG, "$role disconnected ($code $reason)")
+            if (role == "glasses") {
+                launches.leave(conn)
+                turnEnd()
+            }
+            peers()
+        }
     }
 
     override fun onMessage(conn: WebSocket, message: ByteBuffer) {
@@ -241,11 +254,17 @@ class Broker internal constructor(
         }
     }
 
-    private fun peers() {
+    private fun peers(resumed: Boolean = false) {
         val glasses = roles.containsValue("glasses")
         val page = roles.containsValue("page")
-        val notice = JSONObject().put("t", "peer").put("glasses", glasses).put("page", page).toString()
-        for (conn in roles.keys) if (conn.isOpen) runCatching { conn.send(notice) }
+        val peer = JSONObject().put("t", "peer").put("glasses", glasses).put("page", page)
+        val notice = peer.toString()
+        // Tell the page first, before the HUD can issue get-history. Only the
+        // page needs the comparison result. The launch ID stays in the broker.
+        val pageNotice = if (resumed) peer.put("sameLaunch", true).toString() else notice
+        sendTo("page") { it.send(pageNotice) }
+        sendTo("glasses") { it.send(notice) }
+        sendTo("ctl") { it.send(notice) }
         Relay.update { it.copy(glasses = glasses, page = page) }
     }
 
@@ -284,6 +303,25 @@ class Broker internal constructor(
             else -> return
         }
         Log.i("G2RelayTurn", "$role $event")
+    }
+}
+
+// Only an exact match with the last departing chat socket can undo its reset.
+// A generic resume flag (including one from an older launch) isn't sufficient.
+internal class ChatLaunches<T : Any> {
+    private val active = mutableMapOf<T, String?>()
+    private var departed: String? = null
+
+    fun join(socket: T, launch: String?): Boolean {
+        val resumed = active.isEmpty() && launch != null && launch == departed
+        active[socket] = launch
+        departed = null
+        return resumed
+    }
+
+    fun leave(socket: T) {
+        val launch = active.remove(socket)
+        if (active.isEmpty()) departed = launch
     }
 }
 

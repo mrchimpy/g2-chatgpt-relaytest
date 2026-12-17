@@ -132,12 +132,12 @@ async function fixture(t) {
     chats: eventsLog.filter(e => e.t === 'chats'),
     live: window.__synthMic.live.active,
   }))
-  const begin = async () => {
-    await page.evaluate(() => post('start', { chat: 'room' }))
+  const begin = async (chat = 'room') => {
+    await page.evaluate(chat => post('start', { chat }), chat)
     await advance(200)
   }
   const record = async (opts = {}) => {
-    await begin()
+    await begin(opts.chat)
     assert.equal((await read()).phase, 'listening')
     await page.evaluate(opts => {
       window.next = opts
@@ -536,4 +536,275 @@ test('5: navigation queued across two silent attempts cannot clear the second re
   assert.equal(result.calls.includes('send'), false)
   await f.begin()
   assert.equal((await f.read()).phase, 'listening')
+})
+
+// Drive the same peer and get-history events that the 0.6.2 plugin produces.
+// Clock and DOM are local. A delayed button simulates an in-flight SPA switch.
+async function exitFixture(t, { delay = 0, connected = true } = {}) {
+  const f = await fixture(t)
+  await f.page.evaluate(delay => {
+    const button = document.createElement('button')
+    button.dataset.testid = 'create-new-chat-button'
+    button.onclick = () => {
+      calls.push('new-chat')
+      if (window.blockNewChat) return
+      setTimeout(() => {
+        history.pushState({}, '', '/')
+        document.querySelector('main').replaceChildren()
+      }, delay)
+    }
+    document.querySelector('nav').append(button)
+    window.connectHud = sameLaunch => {
+      post('peer', { glasses: true, page: true, sameLaunch })
+      post('get-history')
+    }
+    window.disconnectHud = () => post('peer', { glasses: false, page: true })
+  }, delay)
+  f.connect = (same = false) => f.page.evaluate(same => connectHud(same), same)
+  f.exit = () => f.page.evaluate(() => disconnectHud())
+  if (connected) {
+    await f.connect()
+    await f.advance(700)
+    await f.page.evaluate(() => { eventsLog.length = 0 })
+  }
+  return f
+}
+
+test('exit: initial page and incidental peer notices cannot schedule a reset', async t => {
+  const f = await exitFixture(t, { connected: false })
+  await f.exit()
+  await f.advance(6000)
+  await f.connect()
+  await f.page.evaluate(() => post('peer', { glasses: true, page: true }))
+  await f.advance(6000)
+  const r = await f.read()
+  assert.deepEqual(r.calls, [])
+  assert.equal(r.chat, '/c/room')
+  assert.equal(r.histories.at(-1).chat, 'room')
+})
+
+test('exit: resets once at five seconds, then normal launch takes only the existing history wait', async t => {
+  const f = await exitFixture(t)
+  await f.exit()
+  await f.advance(2500)
+  await f.exit() // another peer leaves while the glasses are absent
+  await f.advance(2499)
+  assert.deepEqual((await f.read()).calls, [])
+  await f.advance(1)
+  assert.deepEqual((await f.read()).calls, ['new-chat'])
+  await f.advance(1000)
+  await f.page.evaluate(() => { eventsLog.length = 0 })
+  await f.connect()
+  await f.advance(610)
+  const r = await f.read()
+  assert.equal(r.chat, '/')
+  assert.ok(r.histories.length > 0)
+  assert.ok(r.histories.every(h => h.chat === null && !h.turns.length))
+  assert.deepEqual(r.calls, ['new-chat'])
+  assert.equal(r.live, false)
+  assert.deepEqual(r.errors, [])
+})
+
+test('exit: a retry by the same launch preserves the chat and cancels only its own timer', async t => {
+  const f = await exitFixture(t)
+  await f.exit()
+  await f.advance(4999)
+  await f.connect(true)
+  await f.advance(5500)
+  let r = await f.read()
+  assert.deepEqual(r.calls, [])
+  assert.equal(r.histories.at(-1).chat, 'room')
+  await f.exit()
+  await f.advance(5700)
+  r = await f.read()
+  assert.deepEqual(r.calls, ['new-chat'])
+  assert.equal(r.chat, '/')
+})
+
+test('exit: a fresh launch during grace accelerates reset and blocks stale snapshots', async t => {
+  const f = await exitFixture(t, { delay: 900 })
+  await f.page.evaluate(() => post('get-history'))
+  await f.exit()
+  await f.advance(100)
+  await f.connect()
+  await f.advance(700)
+  assert.deepEqual((await f.read()).calls, ['new-chat'])
+  assert.deepEqual((await f.read()).histories, [])
+  await f.advance(1000)
+  const r = await f.read()
+  assert.deepEqual(r.histories.map(h => [h.why, h.chat]), [['new-chat', null]])
+  await f.page.evaluate(() => post('start', { chat: null }))
+  await f.advance(6000)
+  assert.equal((await f.read()).phase, 'listening')
+  assert.deepEqual((await f.read()).calls, ['new-chat', 'listen'])
+})
+
+test('exit: reconnect during navigation shares one operation and only publishes the blank result', async t => {
+  const f = await exitFixture(t, { delay: 1800 })
+  await f.exit()
+  await f.advance(5200)
+  await f.connect()
+  await f.page.evaluate(() => { post('get-history'); post('new-chat') })
+  await f.advance(1000)
+  assert.deepEqual((await f.read()).histories, [])
+  await f.advance(1600)
+  const r = await f.read()
+  assert.deepEqual(r.calls, ['new-chat'])
+  assert.deepEqual(r.histories.map(h => h.chat), [null])
+  assert.deepEqual(r.errors, [])
+})
+
+test('exit: a blank page requires no click, even when reopening immediately', async t => {
+  const f = await exitFixture(t)
+  await f.page.evaluate(() => history.pushState({}, '', '/'))
+  await f.exit()
+  await f.connect()
+  await f.advance(6500)
+  const r = await f.read()
+  assert.deepEqual(r.calls, [])
+  assert.equal(r.histories.at(-1).chat, null)
+  assert.deepEqual(r.histories.at(-1).turns, [])
+})
+
+test('exit: finish a submitted reply before switching, including across a new launch', async t => {
+  const f = await exitFixture(t)
+  await f.record()
+  await f.page.evaluate(() => {
+    window.stopControl = stopButton()
+    window.answer = assistant('in_progress', 'still going')
+  })
+  await f.exit()
+  await f.advance(6000)
+  await f.connect()
+  await f.advance(900)
+  let r = await f.read()
+  assert.equal(r.phase, 'replying')
+  assert.deepEqual(r.histories, [])
+  assert.deepEqual(r.calls, ['listen', 'upload', 'send'])
+  await f.page.evaluate(() => {
+    stopControl.remove()
+    answer.dataset.talvtTurnState = 'complete'
+    answer.querySelector('.markdown').textContent = 'Final'
+  })
+  await f.advance(2000)
+  r = await f.read()
+  assert.equal(r.phase, 'idle')
+  assert.equal(r.done.at(-1)?.text, 'Final')
+  assert.deepEqual(r.calls, ['listen', 'upload', 'send', 'new-chat'])
+  assert.deepEqual(r.histories.map(h => h.chat), [null])
+})
+
+test('exit: a failed preparation leaves ordinary startup fallback available', async t => {
+  const f = await exitFixture(t)
+  await f.page.evaluate(() => { window.blockNewChat = true })
+  await f.exit()
+  await f.advance(9500)
+  await f.connect()
+  await f.advance(650)
+  const r = await f.read()
+  assert.deepEqual(r.errors, [])
+  assert.equal(r.histories.at(-1).chat, 'room')
+  await f.page.evaluate(() => { window.blockNewChat = false; post('new-chat') })
+  await f.advance(1000)
+  assert.equal((await f.read()).histories.at(-1).chat, null)
+  assert.deepEqual((await f.read()).calls, ['new-chat', 'new-chat'])
+})
+
+test('exit: unsubmitted audio is canceled, never transcribed or sent', async t => {
+  const f = await exitFixture(t)
+  await f.begin()
+  await f.exit()
+  await f.advance(6000)
+  const r = await f.read()
+  assert.deepEqual(r.calls, ['listen', 'cancel', 'new-chat'])
+  assert.equal(r.live, false)
+  assert.equal(r.phase, 'idle')
+})
+
+test('exit: a phone-side conversation switch is left alone until normal launch fallback', async t => {
+  const f = await exitFixture(t)
+  await f.exit()
+  await f.page.evaluate(() => history.pushState({}, '', '/c/phone'))
+  await f.advance(6000)
+  await f.connect()
+  await f.advance(650)
+  const r = await f.read()
+  assert.deepEqual(r.calls, [])
+  assert.equal(r.histories.at(-1).chat, 'phone')
+})
+
+test('exit: losing the page connection invalidates old reset work', async t => {
+  const f = await exitFixture(t)
+  await f.exit()
+  await f.page.evaluate(() => post('bridge', { s: 'closed, retry in 1 s' }))
+  await f.advance(6000)
+  await f.connect()
+  await f.advance(650)
+  assert.deepEqual((await f.read()).calls, [])
+  assert.equal((await f.read()).histories.at(-1).chat, 'room')
+})
+
+test('exit: a first prompt may gain its chat ID and finish between path checks', async t => {
+  const f = await exitFixture(t)
+  await f.page.evaluate(() => history.pushState({}, '', '/'))
+  await f.advance(400)
+  await f.record({ chat: null })
+  await f.exit()
+  await f.advance(50)
+  await f.page.evaluate(() => {
+    history.pushState({}, '', '/c/first')
+    assistant('complete', 'Quick reply')
+  })
+  await f.advance(6100)
+  const r = await f.read()
+  assert.equal(r.done.at(-1)?.text, 'Quick reply')
+  assert.deepEqual(r.calls, ['listen', 'upload', 'send', 'new-chat'])
+  assert.equal(r.chat, '/')
+})
+
+test('exit: a draft written on the phone during grace is preserved', async t => {
+  const f = await exitFixture(t)
+  await f.exit()
+  await f.page.evaluate(() => { document.querySelector('textarea').value = 'Unsent' })
+  await f.advance(6000)
+  assert.equal((await f.read()).chat, '/c/room')
+  assert.equal(await f.page.locator('textarea').inputValue(), 'Unsent')
+  assert.deepEqual((await f.read()).calls, [])
+})
+
+test('exit: a released prompt waiting for transcription still sends exactly once', async t => {
+  const f = await exitFixture(t)
+  await f.record({ delay: 7000 })
+  assert.equal((await f.read()).phase, 'transcribing')
+  await f.exit()
+  await f.advance(5400)
+  assert.deepEqual((await f.read()).calls, ['listen', 'upload'])
+  await f.advance(2000)
+  assert.equal((await f.read()).phase, 'replying')
+  await f.page.evaluate(() => { assistant('complete', 'Final') })
+  await f.advance(2000)
+  const r = await f.read()
+  assert.deepEqual(r.calls, ['listen', 'upload', 'send', 'new-chat'])
+  assert.deepEqual(r.done.map(a => a.text), ['Final'])
+})
+
+test('exit: a release already received while the page mic opens is not a dropped hold', async t => {
+  const f = await exitFixture(t)
+  await f.page.evaluate(() => {
+    const button = document.querySelector('#mic')
+    const open = button.onclick
+    button.onclick = () => setTimeout(open, 900)
+  })
+  await f.begin()
+  assert.equal((await f.read()).phase, 'starting')
+  await f.page.evaluate(() => {
+    dispatchEvent(new MessageEvent('message', { data: { g2pcm: new Int16Array(16000).fill(3200).buffer } }))
+    post('stop')
+    disconnectHud()
+  })
+  await f.advance(2000)
+  assert.equal((await f.read()).phase, 'replying')
+  await f.page.evaluate(() => { assistant('complete', 'Final') })
+  await f.advance(4000)
+  assert.deepEqual((await f.read()).calls, ['listen', 'upload', 'send', 'new-chat'])
 })
