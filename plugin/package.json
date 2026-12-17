@@ -1,7 +1,7 @@
 {
   "name": "g2-chatgpt-relay-plugin",
   "private": true,
-  "version": "0.6.2",
+  "version": "0.6.7",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -14,7 +14,8 @@
     "qr": "evenhub qr --port 5173"
   },
   "dependencies": {
-    "@evenrealities/even_hub_sdk": "^0.0.16"
+    "@evenrealities/even_hub_sdk": "^0.0.16",
+    "@evenrealities/pretext": "0.1.4"
   },
   "devDependencies": {
     "@evenrealities/evenhub-cli": "^0.2.0",

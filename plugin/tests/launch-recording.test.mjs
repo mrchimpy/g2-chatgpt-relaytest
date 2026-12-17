@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { createContext, Script } from 'node:vm'
+import * as layout from '../src/text-layout.ts'
 
 // Run the actual plugin against an in-memory Even bridge and WebSocket. Only
 // the SDK import is substituted; startup, message handling, and gestures are
@@ -10,7 +11,9 @@ import { createContext, Script } from 'node:vm'
 const source = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8')
 const sdkImport = /import\s*\{([\s\S]*?)\}\s*from\s*['"]@evenrealities\/even_hub_sdk['"]\s*;?/
 if (!sdkImport.test(source)) throw new Error('Test harness could not locate the Even SDK import')
-const executable = stripTypeScriptTypes(source.replace(sdkImport, 'const {$1} = sdk\n'), { mode: 'transform' })
+const layoutImport = /import\s*\{([^}]+)\}\s*from\s*['"]\.\/text-layout\.ts['"]/
+const executable = stripTypeScriptTypes(source.replace(sdkImport, 'const {$1} = sdk\n')
+  .replace(layoutImport, 'const {$1} = layout'), { mode: 'transform' })
 
 const GESTURE = {
   tap: 0,
@@ -24,8 +27,13 @@ const GESTURE = {
 }
 const HISTORY = { t: 'history', why: 'asked', chat: 'live-chat', title: 'Live chat', turns: [] }
 const FRESH_HISTORY = { t: 'history', why: 'new-chat', chat: null, title: 'ChatGPT', turns: [] }
+const DISPLAY_KEY = 'chatrelay.display'
+const standardStorage = () => new Map([[DISPLAY_KEY, 'standard']])
 
-async function fixture(t, { cache = null, startupResult = 0, microphoneResult = true, storage = new Map() } = {}) {
+async function fixture(t, {
+  cache = null, startupResult = 0, microphoneResult = true, storage = new Map(),
+  rejectCompact = false, readOnlyDisplay = false, localStorage,
+} = {}) {
   let now = 1000
   let nextTimer = 1
   let eventHandler
@@ -42,6 +50,8 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
   const sockets = []
   const shutdowns = []
   const display = new Map()
+  const updates = []
+  let releaseUpdate
 
   const flush = async () => {
     // Bridge methods resolve asynchronously; drain their short continuation
@@ -76,19 +86,26 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
   class Container {
     constructor(properties) { Object.assign(this, properties) }
   }
+  const rejects = page => rejectCompact && page.textObject.some(c => c.containerName === 'body' && c.height === 260)
   const bridge = {
     async createStartUpPageContainer(page) {
       currentPage = page
       events.push('startup-page')
+      if (rejects(page)) return 2
       return startupResult
     },
     async rebuildPageContainer(page) {
+      if (rejects(page)) return false
       currentPage = page
+      display.clear()
       events.push('rebuild-page')
       return true
     },
     async textContainerUpgrade(update) {
+      assert.ok(currentPage.textObject.some(c => c.containerID === update.containerID), 'update requires a visible container')
+      updates.push(update)
       display.set(update.containerName, update.content)
+      if (releaseUpdate === null) return new Promise(resolve => { releaseUpdate = resolve })
       return true
     },
     onEvenHubEvent(callback) {
@@ -99,7 +116,11 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
       if (key === 'chatrelay.history') return cache === null ? null : JSON.stringify(cache)
       return storage.get(key) ?? null
     },
-    async setLocalStorage(key, value) { storage.set(key, value); return true },
+    async setLocalStorage(key, value) {
+      if (key === DISPLAY_KEY && readOnlyDisplay) return false
+      storage.set(key, value)
+      return true
+    },
     async audioControl(enabled, source) {
       events.push(enabled ? 'microphone-on' : 'microphone-off')
       microphones.push({ enabled, source })
@@ -165,6 +186,8 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
   }
   const context = createContext({
     sdk,
+    layout,
+    localStorage,
     crypto: globalThis.crypto,
     TextEncoder,
     URL,
@@ -193,11 +216,21 @@ async function fixture(t, { cache = null, startupResult = 0, microphoneResult = 
     if (messages.filter(message => message.t === 'new-chat').length > previousNewChats) await receive(FRESH_HISTORY)
   }
   return {
-    events, microphones, frames, shutdowns, sockets, display,
+    events, microphones, frames, shutdowns, sockets, display, updates,
+    page: () => currentPage,
+    items: () => currentPage.listObject[0].itemContainer.itemName,
+    deferUpdate() { releaseUpdate = null },
+    async releaseUpdate() { releaseUpdate(true); releaseUpdate = undefined; await flush() },
     sent: type => messages.filter(message => message.t === type),
     open, receive, gesture, select, ready, advance,
     suspendTimers(ms) { now += ms },
-    async textGesture(type) { eventHandler({ textEvent: { eventType: type } }); await flush() },
+    async textGesture(type) {
+      const targets = currentPage.textObject.filter(c => c.isEventCapture === 1)
+      assert.equal(targets.length, 1)
+      const { containerID, containerName } = targets[0]
+      eventHandler({ textEvent: { containerID, containerName, eventType: type } })
+      await flush()
+    },
     deferMicrophoneStart() { deferNextStart = true },
     async releaseMicrophoneStart() { releaseStart(true); await flush() },
     async disconnect() { currentSocket().close(); await flush() },
@@ -268,7 +301,7 @@ test('one launch identity per plugin instance, retained only on socket retry', a
 })
 
 test('manual turns name G2 only after both capture and dictation are ready', async t => {
-  const f = await fixture(t)
+  const f = await fixture(t, { storage: standardStorage() })
   f.deferMicrophoneStart()
   await f.ready()
   await f.gesture(GESTURE.hold)
@@ -293,7 +326,7 @@ test('manual turns name G2 only after both capture and dictation are ready', asy
 })
 
 test('local check cannot send browser commands or audio, including stale SDK events', async t => {
-  const f = await fixture(t, { cache: { turns: [{ user: 'cached', reply: 'old' }] } })
+  const f = await fixture(t, { storage: standardStorage(), cache: { turns: [{ user: 'cached', reply: 'old' }] } })
   await f.open()
   await bt(f, 'pending')
   await f.receive({ t: 'peer', page: true, glasses: true })
@@ -419,7 +452,7 @@ async function beginHold(f, bluetooth, turn = 1) {
 }
 
 test('cached history, shortcut hold and duplicate synchronization never arm a microphone', async t => {
-  const f = await fixture(t, { cache: { chat: 'old', title: 'Cached', turns: [{ user: 'old', reply: 'reply' }] } })
+  const f = await fixture(t, { storage: standardStorage(), cache: { chat: 'old', title: 'Cached', turns: [{ user: 'old', reply: 'reply' }] } })
   await f.open()
   await f.receive({ t: 'peer', page: true, glasses: true })
   assert.equal(f.sent('get-history').length, 1)
@@ -468,7 +501,9 @@ test('the first double tap opens the menu during initial sync and Exit remains t
   await f.receive({ t: 'peer', page: true })
   await f.gesture(GESTURE.double)
   assert.ok(f.menuOpen())
+  const rebuilds = f.events.filter(e => e === 'rebuild-page').length
   await f.select(undefined)
+  assert.equal(f.events.filter(e => e === 'rebuild-page').length, rebuilds, 'Exit skips the chat rebuild')
   await f.receive(HISTORY)
   assert.deepEqual(f.shutdowns, [0])
   assertIdle(f)
@@ -608,7 +643,7 @@ test('BT input selection still requests a fresh chat when the live thread has hi
 })
 
 test('headset loss cancels with no fallback or late release submission', async t => {
-  const f = await authenticated(t)
+  const f = await authenticated(t, standardStorage())
   await beginHold(f, true)
   await f.advance(1800)
   await f.receive({ t: 'bt-abort', turn: 1 })
@@ -661,15 +696,15 @@ for (const bluetooth of [false, true]) {
   const start = bluetooth ? 'bt-start' : 'start'
   const stop = bluetooth ? 'bt-stop' : 'stop'
   const cancel = bluetooth ? 'bt-cancel' : 'cancel'
-  async function idle(t) {
-    if (bluetooth) return authenticated(t)
-    const f = await fixture(t)
+  async function idle(t, storage = new Map()) {
+    if (bluetooth) return authenticated(t, storage)
+    const f = await fixture(t, { storage })
     await f.ready()
     return f
   }
 
   test(label + ' stays idle after launch, tap, orphan release and background events', async t => {
-    const f = await idle(t)
+    const f = await idle(t, standardStorage())
     await f.gesture(GESTURE.tap)
     await f.gesture(GESTURE.release)
     await f.gesture(GESTURE.foregroundExit)
@@ -681,7 +716,7 @@ for (const bluetooth of [false, true]) {
   })
 
   test(label + ' ignores taps while preparing and during recording, then submits exactly once', async t => {
-    const f = await idle(t)
+    const f = await idle(t, standardStorage())
     await f.gesture(GESTURE.hold)
     await f.gesture(GESTURE.tap)
     await f.gesture(GESTURE.hold)
@@ -781,4 +816,407 @@ for (const bluetooth of [false, true]) {
       if (['too short', 'at limit', 'suspended timer'].includes(reason)) assert.equal(f.sent(cancel).length, 1)
     })
   }
+}
+
+// Display profiles run through the production gesture, render, and paging code.
+const rowNumbers = (first, last) => Array.from({ length: last - first + 1 }, (_, i) => 'Row ' + (first + i)).join('\n')
+
+async function showRows(f, count) {
+  await f.receive({ ...HISTORY, turns: [{ user: '', reply: rowNumbers(1, count), done: true }] })
+  await f.advance(240)
+}
+
+async function openDisplay(f) {
+  await f.gesture(GESTURE.double)
+  assert.equal(f.items()[0], 'Exit')
+  assert.equal(f.items()[6], 'Display')
+  await f.select(6)
+  assert.equal(f.page().textObject[0].content, 'Display')
+  assert.match(f.page().textObject[1].content, /2 taps: back/)
+}
+
+async function chooseDisplay(f, index) {
+  await openDisplay(f)
+  await f.select(index)
+  await f.advance(240)
+  assert.ok(!f.menuOpen())
+}
+
+async function swipe(f, direction) {
+  await f.textGesture(direction)
+  await f.advance(240)
+}
+
+for (const compact of [true, false]) {
+  const name = compact ? 'Compact A' : 'Standard'
+  const rows = compact ? 9 : 8
+  test(name + ' reserves space for native bounce and sends only visible rows', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    const page = f.page()
+    assert.equal(page.containerTotalNum, compact ? 2 : 3)
+    const boxes = Array.from(page.textObject, c => [c.containerName, c.xPosition, c.width, c.yPosition, c.height, c.paddingLength, c.isEventCapture])
+    assert.deepEqual(boxes, [
+      ['status', 0, 576, 0, 28, 0, 0],
+      ['body', 4, 568, 28, compact ? 260 : 232, 0, 1],
+      ...(compact ? [] : [['hint', 0, 576, 260, 28, 0, 0]]),
+    ])
+    assert.ok(page.textObject.every(c => c.content === ''))
+    assert.ok(page.textObject.find(c => c.containerName === 'body').height - 27 * rows >= 16)
+    await f.ready()
+    const row = '한글'.repeat(15) + '한' // 31 glyphs at 18 px each
+    await f.receive({ ...HISTORY, turns: [{ user: '', reply: row.repeat(12) }] })
+    await f.advance(240)
+    assert.equal(f.display.get('body'), Array(compact ? 9 : 8).fill(row).join('\n'))
+    assert.equal(f.display.has('hint'), !compact)
+    assert.ok(f.updates.every(u => Buffer.byteLength(u.content) < 2048))
+    assertIdle(f)
+  })
+
+  test(name + ' pages a 17-row answer without repeating a single row', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    await f.ready()
+    await showRows(f, 17)
+    const pages = compact ? [[1, 9], [10, 17]] : [[1, 8], [9, 16], [17, 17]]
+    for (const [i, [first, last]] of pages.entries()) {
+      assert.equal(f.display.get('body'), rowNumbers(first, last))
+      assert.ok(f.display.get('status').endsWith(`${i + 1}/${pages.length}`))
+      await f.textGesture(GESTURE.down)
+      await f.advance(180)
+    }
+    assert.equal(f.display.get('body'), rowNumbers(...pages.at(-1)))
+    for (let i = 1; i < pages.length; i++) await f.textGesture(GESTURE.up)
+    await f.advance(180)
+    assert.equal(f.display.get('body'), rowNumbers(...pages[0]))
+  })
+
+  test(name + ' turns 20 rows into three distinct pages and reverses them exactly', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    await f.ready()
+    await showRows(f, 20)
+    const pages = compact ? [[1, 9], [10, 18], [19, 20]] : [[1, 8], [9, 16], [17, 20]]
+    for (const [i, gesture] of [[0, GESTURE.up], [1, GESTURE.down], [2, GESTURE.down],
+      [2, GESTURE.down], [1, GESTURE.up], [0, GESTURE.up]]) {
+      await swipe(f, gesture)
+      assert.equal(f.display.get('body'), rowNumbers(...pages[i]))
+      assert.ok(f.display.get('status').endsWith(` ${i < 2 ? '↓' : ''}${i + 1}/3`))
+    }
+    assertIdle(f)
+  })
+
+  test(name + ' preserves the new question boundary across history, swipes and menu jumps', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    await f.ready()
+    await f.receive({ ...HISTORY, turns: [
+      { user: '', reply: rowNumbers(1, rows + 3) },
+      { user: 'Second question', reply: rowNumbers(101, 100 + rows) },
+    ] })
+    await f.advance(240)
+    const latest = '› Second question\n' + rowNumbers(101, 99 + rows)
+    assert.equal(f.display.get('body'), latest)
+    assert.match(f.display.get('status'), /↓3\/4$/)
+    await swipe(f, GESTURE.down)
+    assert.equal(f.display.get('body'), 'Row ' + (100 + rows))
+    assert.match(f.display.get('status'), /4\/4$/)
+    await swipe(f, GESTURE.up)
+    assert.equal(f.display.get('body'), latest)
+    await swipe(f, GESTURE.up)
+    assert.equal(f.display.get('body'), rowNumbers(4, rows + 3))
+    await swipe(f, GESTURE.up)
+    assert.equal(f.display.get('body'), rowNumbers(1, 3))
+    await swipe(f, GESTURE.down)
+    await swipe(f, GESTURE.down)
+    assert.equal(f.display.get('body'), latest)
+    await f.gesture(GESTURE.double)
+    await f.select(5) // Go to beginning
+    await f.advance(240)
+    assert.equal(f.display.get('body'), rowNumbers(1, rows))
+    assert.match(f.display.get('status'), /↓1\/3$/)
+    await f.gesture(GESTURE.double)
+    await f.select(4) // Jump to latest turn
+    await f.advance(240)
+    assert.equal(f.display.get('body'), latest)
+    assert.match(f.display.get('status'), /↓3\/4$/)
+    assertIdle(f)
+  })
+
+  test(name + ' holds a streamed page still as the answer grows, then clamps after a correction', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    await f.ready()
+    await showRows(f, rows)
+    await beginHold(f, false)
+    await f.advance(1200)
+    await f.textGesture(GESTURE.release)
+    await f.receive({ t: 'transcript', text: 'Follow-up' })
+    await f.receive({ t: 'reply', text: rowNumbers(1, rows), done: false })
+    await f.advance(240)
+    const first = '› Follow-up\n' + rowNumbers(1, rows - 1)
+    assert.equal(f.display.get('body'), first)
+    await swipe(f, GESTURE.down)
+    assert.equal(f.display.get('body'), 'Row ' + rows)
+    await f.receive({ t: 'reply', text: rowNumbers(1, rows * 2 + 1), done: false })
+    await f.advance(240)
+    assert.equal(f.display.get('body'), rowNumbers(rows, rows * 2 - 1))
+    assert.match(f.display.get('status'), /↓3\/4$/)
+    await swipe(f, GESTURE.down)
+    assert.equal(f.display.get('body'), rowNumbers(rows * 2, rows * 2 + 1))
+    await f.receive({ t: 'reply', text: rowNumbers(1, rows - 1), done: true })
+    await f.advance(240)
+    assert.equal(f.display.get('body'), first)
+    assert.match(f.display.get('status'), /2\/2$/)
+    await swipe(f, GESTURE.up)
+    assert.equal(f.display.get('body'), rowNumbers(1, rows))
+    await swipe(f, GESTURE.down)
+    assert.equal(f.display.get('body'), first)
+  })
+}
+
+test('Display remembers the selection across launches and Back leaves the previous choice intact', async t => {
+  const storage = new Map()
+  const f = await fixture(t, { storage })
+  await f.ready()
+  await openDisplay(f)
+  assert.deepEqual(Array.from(f.items()), ['Standard (8 lines)', '● Compact A (9 lines)', 'Back'])
+  await f.gesture(GESTURE.double)
+  assert.equal(f.items()[0], 'Exit')
+  await f.select(6)
+  await f.select(2)
+  assert.equal(f.items()[6], 'Display')
+  await f.gesture(GESTURE.double)
+  assert.ok(!f.menuOpen())
+  assert.equal(storage.has(DISPLAY_KEY), false)
+  await chooseDisplay(f, undefined) // the first item has no index on some firmware
+  assert.equal(storage.get(DISPLAY_KEY), 'standard')
+  assertIdle(f)
+  const next = await fixture(t, { storage })
+  assert.equal(next.page().containerTotalNum, 3)
+  await next.ready()
+  await openDisplay(next)
+  assert.match(next.items()[0], /^● Standard/)
+  await next.select(1)
+  assert.equal(storage.get(DISPLAY_KEY), 'compact')
+  assert.equal((await fixture(t, { storage })).page().containerTotalNum, 2)
+  assertIdle(next)
+})
+
+test('a borderline line breaks at the same word after switching layouts in place', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  const wide = 'W'.repeat(30)
+  const sentence = 'The glasses can display this sentence comfortably on two lines.'
+  const reply = [sentence, wide + ' computer', rowNumbers(4, 13)].join('\n')
+  await f.receive({ ...HISTORY, turns: [{ user: '', reply }] })
+  await f.advance(240)
+  const first = f.display.get('body')
+  assert.equal(first, [sentence, wide, 'computer', rowNumbers(4, 9)].join('\n'))
+  await chooseDisplay(f, 0)
+  assert.equal(f.display.get('body'), first.split('\n').slice(0, 8).join('\n'))
+  await chooseDisplay(f, 1)
+  assert.equal(f.display.get('body'), first)
+  assert.ok(f.updates.every(u => u.containerName !== 'gestures'))
+  assertIdle(f)
+})
+
+test('an overwide ninth row continues on the very next swipe and returns on one swipe', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  const digits = '0'.repeat(48)
+  const reply = [rowNumbers(1, 8), digits, rowNumbers(11, 17)].join('\n')
+  await f.receive({ ...HISTORY, turns: [{ user: '', reply }] })
+  await f.advance(240)
+  const first = f.display.get('body')
+  assert.equal(first, rowNumbers(1, 8) + '\n' + digits.slice(0, 46))
+  await f.textGesture(GESTURE.down)
+  await f.advance(240)
+  assert.equal(f.display.get('body'), ['00', rowNumbers(11, 17)].join('\n'))
+  await f.textGesture(GESTURE.up)
+  await f.advance(240)
+  assert.equal(f.display.get('body'), first)
+})
+
+test('the cached live turn reflows as the transcript and streamed reply change', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await beginHold(f, false)
+  await f.advance(1050)
+  await f.textGesture(GESTURE.release)
+  const wide = 'W'.repeat(30)
+  await f.receive({ t: 'transcript', text: 'Question' })
+  await f.receive({ t: 'reply', text: wide + ' com', done: false })
+  await f.advance(240)
+  assert.equal(f.display.get('body'), '› Question\n' + wide + ' com')
+  await f.receive({ t: 'transcript', text: 'Corrected question' })
+  await f.receive({ t: 'reply', text: wide + ' computer', done: false })
+  await f.advance(240)
+  assert.equal(f.display.get('body'), '› Corrected question\n' + wide + '\ncomputer')
+  await f.receive({ t: 'reply', text: wide + ' computer screen', done: true })
+  await f.advance(240)
+  assert.equal(f.display.get('body'), '› Corrected question\n' + wide + '\ncomputer screen')
+})
+
+test('menu lists capture selections, then hand swipes back to the body in both modes', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await showRows(f, 20)
+  for (const choice of [0, 1]) {
+    await openDisplay(f)
+    assert.equal(f.page().listObject[0].isEventCapture, 1)
+    assert.ok(f.page().textObject.every(c => !c.isEventCapture))
+    await f.select(choice)
+    await f.advance(240)
+    assert.deepEqual(Array.from(f.page().textObject.filter(c => c.isEventCapture), c => c.containerName), ['body'])
+    await swipe(f, GESTURE.down)
+    assert.equal(f.display.get('body'), choice ? rowNumbers(10, 18) : rowNumbers(9, 16))
+    await swipe(f, GESTURE.up)
+  }
+  assertIdle(f)
+})
+
+test('changing layout preserves the top row mid-answer and retains the end on the last screen', async t => {
+  const f = await fixture(t)
+  await f.ready()
+  await showRows(f, 26)
+  await f.gesture(GESTURE.down)
+  await chooseDisplay(f, 0)
+  assert.equal(f.display.get('body'), rowNumbers(10, 17))
+  await chooseDisplay(f, 1)
+  assert.equal(f.display.get('body'), rowNumbers(10, 18))
+  assert.equal(f.display.has('hint'), false)
+  await f.gesture(GESTURE.down)
+  await f.gesture(GESTURE.down)
+  await chooseDisplay(f, 0)
+  assert.equal(f.display.get('body'), rowNumbers(25, 26))
+  await chooseDisplay(f, 1)
+  assert.equal(f.display.get('body'), rowNumbers(19, 26))
+  assert.equal(f.sent('get-history').length, 1)
+  assert.equal(f.sent('new-chat').length, 1)
+  assertIdle(f)
+})
+
+test('Compact A surfaces connection, fresh chat, error, and timed notices with no footer', async t => {
+  const f = await fixture(t)
+  await f.open()
+  await f.receive({ t: 'peer', page: true })
+  await f.advance(240)
+  assert.match(f.display.get('status'), /Loading chat/)
+  await f.receive(HISTORY)
+  await f.advance(240)
+  assert.match(f.display.get('status'), /Opening new chat/)
+  await f.receive({ t: 'status', s: 'error', error: 'new chat did not open' })
+  await f.advance(240)
+  assert.match(f.display.get('status'), /Menu > New chat/)
+  assert.match(f.display.get('body'), /New chat did not open/)
+  await f.gesture(GESTURE.double)
+  await f.select(1)
+  await f.receive(FRESH_HISTORY)
+  await f.advance(240)
+  assert.match(f.display.get('status'), /Hold: talk/)
+  await f.receive({ t: 'chats', chats: [] })
+  await f.advance(240)
+  assert.equal(f.display.get('status'), 'No chats in sidebar')
+  await f.advance(2800)
+  assert.match(f.display.get('status'), /New chat/)
+  await f.receive({ t: 'status', s: 'error', error: 'transcript empty' })
+  await f.advance(240)
+  assert.match(f.display.get('status'), /Error/)
+  assert.match(f.display.get('body'), /Empty transcript/)
+  await f.receive({ t: 'peer', page: false })
+  await f.advance(240)
+  assert.match(f.display.get('status'), /not ready/)
+  await f.disconnect()
+  await f.advance(240)
+  assert.match(f.display.get('status'), /offline/)
+  assert.ok(f.updates.every(u => u.containerName !== 'hint'))
+})
+
+test('rejected Compact layouts fall back to Standard without arming a microphone or saving a rejected choice', async t => {
+  const storage = new Map()
+  const f = await fixture(t, { storage, rejectCompact: true })
+  assert.equal(f.page().containerTotalNum, 3)
+  assert.equal(f.events.filter(e => e === 'startup-page').length, 2)
+  await f.ready()
+  await chooseDisplay(f, 1)
+  assert.equal(f.page().containerTotalNum, 3)
+  assert.match(f.display.get('hint'), /Using Standard/)
+  assert.equal(storage.has(DISPLAY_KEY), false)
+  assertIdle(f)
+})
+
+test('unavailable preference storage leaves the selected layout usable', async t => {
+  const f = await fixture(t, { readOnlyDisplay: true })
+  await f.ready()
+  await chooseDisplay(f, 0)
+  assert.match(f.display.get('hint'), /session only/)
+  await showRows(f, 10)
+  assert.equal(f.display.get('body'), rowNumbers(1, 8))
+})
+
+test('a WebView restart with an empty SDK store retains only the layout in origin storage', async t => {
+  const local = new Map()
+  const localStorage = { getItem: key => local.get(key) ?? null, setItem: (k, v) => local.set(k, v) }
+  const f = await fixture(t, { localStorage, readOnlyDisplay: true })
+  await f.ready()
+  await showRows(f, 12)
+  await chooseDisplay(f, 0)
+  assert.deepEqual([...local], [[DISPLAY_KEY, 'standard']])
+  assert.doesNotMatch(f.display.get('hint'), /session only/)
+  const again = await fixture(t, { localStorage })
+  assert.equal(again.page().containerTotalNum, 3)
+  await again.ready()
+  await chooseDisplay(again, 1)
+  assert.deepEqual([...local], [[DISPLAY_KEY, 'compact']])
+  assert.equal((await fixture(t, { localStorage })).page().containerTotalNum, 2)
+})
+
+test('an outstanding BLE write cannot send an old status or hint to the replacement menu', async t => {
+  const f = await fixture(t, { storage: standardStorage() })
+  await f.ready()
+  await f.advance(240)
+  f.deferUpdate()
+  await showRows(f, 17)
+  const count = f.updates.length
+  await openDisplay(f)
+  await f.releaseUpdate()
+  await f.advance(240)
+  assert.equal(f.updates.length, count)
+  await f.select(1)
+  await f.advance(240)
+  assert.equal(f.display.get('body'), rowNumbers(1, 9))
+  assert.equal(f.display.has('hint'), false)
+})
+
+for (const bluetooth of [false, true]) {
+  const label = bluetooth ? 'BT' : 'G2'
+  test(`Compact A shows ${label} recording and handles cancel, release, streaming, and a menu switch`, async t => {
+    const f = bluetooth ? await authenticated(t) : await fixture(t)
+    if (!bluetooth) await f.ready()
+    await beginHold(f, bluetooth)
+    await f.advance(1000)
+    assert.match(f.display.get('status'), new RegExp('Recording over ' + label))
+    await f.gesture(GESTURE.double)
+    await f.gesture(GESTURE.release)
+    assert.equal(f.sent(bluetooth ? 'bt-cancel' : 'cancel').length, 1)
+    assert.equal(f.sent(bluetooth ? 'bt-stop' : 'stop').length, 0)
+    await beginHold(f, bluetooth, 2)
+    await f.advance(1200)
+    await f.gesture(GESTURE.release)
+    assert.equal(f.sent(bluetooth ? 'bt-stop' : 'stop').length, 1)
+    await f.receive({ t: 'transcript', text: 'Test' })
+    await f.receive({ t: 'reply', text: rowNumbers(1, 11), done: false })
+    await f.advance(240)
+    assert.match(f.display.get('status'), /Replying/)
+    assert.equal(f.display.get('body'), '› Test\n' + rowNumbers(1, 8))
+    await openDisplay(f)
+    const count = f.updates.length
+    await f.receive({ t: 'reply', text: rowNumbers(1, 16), done: true, chat: 'test' })
+    await f.advance(240)
+    assert.equal(f.updates.length, count)
+    await f.select(1)
+    await f.advance(240)
+    assert.match(f.display.get('status'), /done/)
+    assert.equal(f.display.get('body'), '› Test\n' + rowNumbers(1, 8))
+    await f.gesture(GESTURE.down)
+    await f.advance(240)
+    assert.equal(f.display.get('body'), rowNumbers(9, 16))
+    assert.ok(f.updates.every(u => u.containerName !== 'hint'))
+  })
 }

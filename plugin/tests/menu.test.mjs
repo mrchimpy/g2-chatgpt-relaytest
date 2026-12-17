@@ -9,8 +9,9 @@ test('Exit is the first relay menu entry', () => {
   assert.match(source, /const MENU: ListPage = \{\s*title: 'Menu',\s*items: \[\s*EXIT_MENU_ITEM,/)
 })
 
-test('Exit bypasses the conversation rebuild', () => {
-  assert.match(source, /if \(selected === EXIT_MENU_ITEM\) \{\s*selected\.run\(\)\s*return\s*\}\s*st\.list = null\s*await bridge\.rebuildPageContainer/)
+test('Exit returns before the conversation rebuild', () => {
+  const close = source.slice(source.indexOf('async function closeList('), source.indexOf('const CHATS_PER_PAGE'))
+  assert.match(close, /if \(selected === EXIT_MENU_ITEM\) \{\s*selected\.run\(\)\s*return\s*\}[\s\S]*bridge\.rebuildPageContainer/)
 })
 
 test('Exit requests immediate shutdown and does not request confirmation', () => {

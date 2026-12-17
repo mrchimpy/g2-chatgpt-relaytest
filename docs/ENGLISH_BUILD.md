@@ -1,5 +1,29 @@
 # English fork build and install
 
+## Plugin 0.6.7 private trial · Directional bounce and full-page swipes
+
+Update the glasses plugin only. Keep Android 0.6.4, your signed-in session, Bluetooth pairing and saved display preference. The text moves briefly in response to each swipe. The native font, horizontal margins and line wrapping stay the same as in 0.6.6. The first row sits 4 px closer to the header.
+
+Compact A advances nine rows and Standard advances eight. A short final page leaves the remaining space empty. The page indicator counts the actual pages, and swiping back restores the previous page. **Jump to latest turn** places the latest question at the top. **Go to beginning** restarts paging at the first line of the conversation.
+
+Try a long answer with the ring and temple control. Watch for the directional bounce, check the right edge, then swipe back from a short final page. See [display verification](display-density-enhancement.md) for the exact checks.
+
+## Plugin 0.6.6 private trial · Matching line breaks and smoother swipes
+
+Update only the glasses plugin. Keep Android 0.6.4, the signed-in session, Bluetooth pairing and the saved display preference. Both layouts use the native font. Standard shows eight rows and a footer. Compact A shows nine rows and keeps notices in the header.
+
+This version uses the G2 font measurements in `@evenrealities/pretext` 0.1.4. Both layouts have 4 px of padding and wrap the conversation at 560 px. A separate empty text container receives gestures to keep the native scroll animation off the reply. The display menu, hold to talk, release to send and double-tap to cancel are unchanged.
+
+Open a familiar long reply in **Chat history**, choose **Go to beginning**, and switch between layouts through **Display**. Compare the words at the ends of the first eight rows. Swipe down once and back up, then swipe up at the top. Check the right edge and the ninth row. See [the simulator results and hardware checks](display-density-enhancement.md).
+
+## Plugin 0.6.5 private trial · Compact A
+
+Update the Even Hub plugin only. Keep the installed Android companion, browser session and Bluetooth pairing. Compact A is the default on first use. The conversation has nine rows under the status line, with brief notices in that line. The native font and 48-unit wrapping budget are unchanged.
+
+Double-tap while idle, open **Display**, and tap **Standard (8 lines)** to restore the footer or **Compact A (9 lines)** to reclaim the space. The dot marks the active layout. Back returns to the main menu. The plugin saves the selection locally under `chatrelay.display`. Changing layouts keeps the current conversation open and sends no history or new-chat request. Exit stays first.
+
+To check the build, compare the same long reply in both modes. Verify the last row, swipe overlap, a mid-reply switch and the saved selection after relaunch. Check hold, release and double-tap cancellation on each available audio route. See [display density results](display-density-enhancement.md) for the simulator comparison and remaining device checks.
+
 ## Android 0.6.3 trial with plugin 0.6.2
 
 This test build covers reply completion, busy recovery and transcription after silence (backlog items 1, 4 and 5). The glasses package, microphone selection, hold-to-talk, history menu and scrolling are unchanged.
@@ -95,7 +119,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.6.2 to beta. Do not run a public publication command. Your tester membership is unchanged. If you already uploaded this version, bump the plugin manifest and package versions before rebuilding.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.6.7 to beta. Your tester membership is unchanged. If the same build is already uploaded, check it in Even Hub before promoting it. A different build needs a new version.
 
 ## Local build
 

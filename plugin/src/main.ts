@@ -16,19 +16,19 @@
 // A lost release cancels the turn at 60 seconds.
 // Leave tap-then-hold to the firmware's native contextual menu.
 //
-// The screen has three text containers: a dim status line, the conversation
-// and a dimmer hint line. Only the visible screen of the conversation is ever
+// The screen has a dim status line and the conversation. Standard also has
+// a hint footer. Only the visible screen of the conversation is ever
 // sent to the glasses: a container takes ~2 KB per update and less when the
 // page is rebuilt, and the firmware ignores partial updates (experiment 6 in
-// docs/界面改造方案.md). Keeping the body within one screen also stops the
-// firmware scrolling it on its own, so every swipe reaches us.
+// docs/界面改造方案.md). The conversation receives swipes directly so the
+// native bounce confirms direction. The plugin changes pages in full steps.
 //
 // Audio goes to the broker as binary 16 kHz s16le frames, framed by
 // {t: "start"} and {t: "stop"}. The page answers with {t: "status"},
 // {t: "transcript"}, {t: "reply", text, done} and {t: "history", turns}.
 //
 // ?broker=127.0.0.1:8777 overrides the broker address; ?calib=1 shows a
-// wrapping test card instead (for tuning LINE_UNITS / BODY_LINES).
+// wrapping test card instead (use ?calib=1&lines=8 or &lines=9).
 import {
   waitForEvenAppBridge,
   TextContainerProperty,
@@ -40,6 +40,7 @@ import {
   OsEventTypeList,
   AudioInputSource,
 } from '@evenrealities/even_hub_sdk'
+import { BODY_MARGIN, HUD_WIDTH, pageRanges, wrap } from './text-layout.ts'
 
 const params = new URL(location.href).searchParams
 const BROKER = `ws://${params.get('broker') ?? '127.0.0.1:8777'}/?role=glasses`
@@ -47,11 +48,6 @@ const BROKER = `ws://${params.get('broker') ?? '127.0.0.1:8777'}/?role=glasses`
 // deduplication only. A socket cannot authorize an Android microphone.
 const launchId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
 let hasConnected = false
-// Wrapping budget for the 576 px container, in "units": a CJK or full-width
-// character counts 2, anything else 1. Simulator calibration (?calib=1): 50
-// digits or 24 CJK characters per line, about 28 px per line.
-const LINE_UNITS = Number(params.get('units') ?? 48)
-const BODY_LINES = Number(params.get('lines') ?? 8)
 const MAX_TALK_MS = 60_000
 const MIN_TALK_MS = 800
 const CACHE_KEY = 'chatrelay.history'
@@ -63,21 +59,47 @@ const bridge = await waitForEvenAppBridge()
 // Measured in the simulator: body lines are ~27.3 px apart; a bare status or
 // hint line needs 28 px and clips below that.
 const LINE_PX = 28
-const BODY_LINE_PX = 27.4
+const DISPLAY_KEY = 'chatrelay.display'
+const PROFILES = {
+  standard: { name: 'Standard', lines: 8, footer: true },
+  compact: { name: 'Compact A', lines: 9, footer: false },
+} as const
+type Profile = keyof typeof PROFILES
+
+async function preferredProfile(): Promise<Profile> {
+  if (params.get('lines') === '8') return 'standard'
+  if (params.get('lines') === '9') return 'compact'
+  // A WebView can keep the display choice across a simulator restart that
+  // clears the SDK store. The SDK also covers launches on a different port.
+  try {
+    const local = localStorage.getItem(DISPLAY_KEY)
+    if (local === 'standard' || local === 'compact') return local
+  } catch {
+    // Some WebViews do not expose origin storage.
+  }
+  try {
+    const saved = await bridge.getLocalStorage(DISPLAY_KEY)
+    return saved === 'standard' ? 'standard' : 'compact'
+  } catch {
+    return 'compact'
+  }
+}
+
+let profile = await preferredProfile()
 const STATUS = { containerID: 1, containerName: 'status' }
 const BODY = { containerID: 2, containerName: 'body' }
 const HINT = { containerID: 3, containerName: 'hint' }
 const LIST = { containerID: 4, containerName: 'list' }
 
-const box = (ids: { containerID: number; containerName: string }, y: number, h: number, color: number, capture: boolean, content = '', pad = 4) =>
+const box = (ids: { containerID: number; containerName: string }, y: number, h: number, color: number, capture: boolean, content = '', margin = 0) =>
   new TextContainerProperty({
-    xPosition: 0,
+    xPosition: margin,
     yPosition: y,
-    width: 576,
+    width: HUD_WIDTH - 2 * margin,
     height: h,
     borderWidth: 0,
     borderColor: 5,
-    paddingLength: pad,
+    paddingLength: 0,
     ...ids,
     content,
     textColor: color,
@@ -86,27 +108,36 @@ const box = (ids: { containerID: number; containerName: string }, y: number, h: 
 
 // Body content stays empty in create/rebuild: those calls fail well below the
 // 2 KB an update accepts, so the text follows in a separate update.
-// Status and hint are one unpadded line each; the body gets the rest.
+// The simulator moves the text by up to 16 px on a swipe. Use horizontal
+// margins instead of all-sided padding to leave 16 px (Standard) or 17 px
+// (Compact A) for the bounce within the body, without a scrollbar.
 const STATUS_H = LINE_PX
-const BODY_H = Math.ceil(BODY_LINES * BODY_LINE_PX) + 8
-const mainPage = () => ({
-  containerTotalNum: 3,
-  textObject: [
-    box(STATUS, 0, STATUS_H, 2, false, '', 0),
-    box(BODY, STATUS_H, BODY_H, 4, true),
-    box(HINT, STATUS_H + BODY_H, 288 - STATUS_H - BODY_H, 1, false, '', 0),
-  ],
-})
+function mainPage(mode: Profile) {
+  const { footer } = PROFILES[mode]
+  const bottom = footer ? 288 - LINE_PX : 288
+  const textObject = [
+    box(STATUS, 0, STATUS_H, 2, false),
+    box(BODY, STATUS_H, bottom - STATUS_H, 4, true, '', BODY_MARGIN),
+  ]
+  if (footer) textObject.push(box(HINT, bottom, LINE_PX, 1, false))
+  return { containerTotalNum: textObject.length, textObject }
+}
 
-const startupResult = await bridge.createStartUpPageContainer(new CreateStartUpPageContainer(mainPage()))
-const startupReady = startupResult === 0 // SDK result code 0 means the HUD was created.
+const createPage = (mode: Profile) => bridge.createStartUpPageContainer(new CreateStartUpPageContainer(mainPage(mode)))
+let startupResult = await createPage(profile)
+// Retry only invalid or oversize layouts. Never start a turn without a HUD.
+if (profile === 'compact' && (startupResult === 1 || startupResult === 2)) {
+  profile = 'standard'
+  startupResult = await createPage(profile)
+}
+const startupReady = startupResult === 0
 
 // --- state -------------------------------------------------------------------
 type Phase = 'idle' | 'starting' | 'listening' | 'waiting' | 'replying' | 'done' | 'error'
 type Turn = { user: string; reply: string; done: boolean }
 type Chat = { id: string; title: string; current: boolean }
-// A page of the system list: the menu, or a page of the chat list.
-type ListPage = { title: string; items: { name: string; run: () => void }[] }
+type ListItem = { name: string } & ({ run: () => void } | { display: Profile } | { submenu: () => ListPage })
+type ListPage = { title: string; items: ListItem[]; parent?: ListPage }
 const st = {
   ws: 'connecting' as string,
   page: false,
@@ -124,7 +155,7 @@ const st = {
   chat: undefined as string | null | undefined,
   cached: false, // turns came from local storage, not yet from the page
   top: 0, // first visible line of the conversation
-  pinned: false, // the last turn may scroll to the top of the screen
+  anchor: 0, // fixed page boundary, even after swiping into older turns
   list: null as ListPage | null, // the list page on screen instead of the conversation
   chats: null as Chat[] | null, // asked for with list-chats, then shown a page at a time
   notice: '', // one-off hint, e.g. why a talk was dropped
@@ -167,12 +198,9 @@ function prepareLaunchChat() {
   else requestFreshChat()
 }
 
-// --- wrapping ----------------------------------------------------------------
+// --- short labels (menu titles and status only) ------------------------------
 const wide = (ch: string) => /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦　-〿]/.test(ch)
 const unitsOf = (ch: string) => (wide(ch) ? 2 : 1)
-// Punctuation that must not start a line: it takes the previous character along.
-const noStart = (ch: string) => /[，。、；：！？）》」』”’,.;:!?)]/.test(ch)
-
 // Cuts text to one line of at most `width` units, marking the cut with …
 function clip(text: string, width: number): string {
   const chars = [...text.replace(/\s+/g, ' ')]
@@ -186,77 +214,52 @@ function clip(text: string, width: number): string {
   return out + '…'
 }
 
-function wrap(text: string, width = LINE_UNITS): string[] {
-  const lines: string[] = []
-  for (const para of text.split('\n')) {
-    if (!para) {
-      lines.push('')
-      continue
-    }
-    let line = ''
-    let units = 0
-    for (const ch of para) {
-      const u = unitsOf(ch)
-      if (units + u > width) {
-        // Break latin words at the last space if it is close enough.
-        const sp = line.lastIndexOf(' ')
-        if (!wide(ch) && ch !== ' ' && sp > 0 && line.length - sp < 12) {
-          lines.push(line.slice(0, sp))
-          line = line.slice(sp + 1)
-          units = [...line].reduce((n, c) => n + unitsOf(c), 0)
-        } else if (noStart(ch) && [...line].length > 1) {
-          const chars = [...line]
-          const carry = chars.pop()!
-          lines.push(chars.join(''))
-          line = carry
-          units = unitsOf(carry)
-        } else {
-          lines.push(line)
-          line = ''
-          units = 0
-        }
-        if (ch === ' ') continue
-      }
-      line += ch
-      units += u
-    }
-    lines.push(line)
-  }
-  // Runs of blank lines waste a screen that only holds a few.
-  return lines.filter((l, i) => l !== '' || (i > 0 && lines[i - 1] !== ''))
+// --- the conversation as lines ---------------------------------------------
+// Measuring completed turns again on every partial reply or timer tick
+// would make rendering cost grow with the whole chat. Cache by turn so
+// changing chats releases the measurements along with the old history.
+const measured = new WeakMap<Turn, { user: string; reply: string; lines: string[] }>()
+function turnLines(turn: Turn): string[] {
+  const { user, reply } = turn
+  const saved = measured.get(turn)
+  if (saved && saved.user === user && saved.reply === reply) return saved.lines
+  const lines = user ? wrap(`› ${user}`) : []
+  if (reply) lines.push(...wrap(reply === '[图片]' ? '[Image]' : reply))
+  measured.set(turn, { user, reply, lines })
+  return lines
 }
 
-// --- the conversation as lines ---------------------------------------------
 // Each turn is a blank separator, the user's words after "› ", then the reply.
-// starts[i] is the first line of turn i (the live turn is last).
-function transcript(): { lines: string[]; starts: number[] } {
+function transcript() {
   const lines: string[] = []
-  const starts: number[] = []
+  let latest = 0
   const all = st.live ? [...st.turns, st.live] : st.turns
   all.forEach((t, i) => {
     if (i > 0) lines.push('')
-    starts.push(lines.length)
-    if (t.user) lines.push(...wrap(`› ${t.user}`))
-    else if (t === st.live && st.phase !== 'replying' && st.phase !== 'done') lines.push('› …')
-    if (t.reply) lines.push(...wrap(t.reply === '[图片]' ? '[Image]' : t.reply).filter((l, j) => j > 0 || l !== ''))
+    latest = lines.length
+    if (!t.user && t === st.live && st.phase !== 'replying' && st.phase !== 'done') lines.push('› …')
+    lines.push(...turnLines(t))
   })
   if (st.phase === 'error' && st.detail) lines.push('', ...wrap(`× ${st.detail}`))
-  return { lines, starts }
+  return { lines, latest }
 }
 
-// The view may sit below the last full screen while a new turn is pinned to
-// the top, the way chat apps scroll a new message up: its reply then streams
-// into the empty space under the question instead of below the fold.
-function maxTop(): number {
-  const { lines, starts } = transcript()
-  const full = Math.max(0, lines.length - BODY_LINES)
-  return st.pinned ? Math.max(full, starts[starts.length - 1] ?? 0) : full
+// Rendering, page numbers and swipes all use the same actual boundaries.
+// A shortened streaming answer can move the last page above the old top.
+function readingPage() {
+  const { lines, latest } = transcript()
+  const pages = pageRanges(lines, PROFILES[profile].lines, st.anchor)
+  let index = pages.length - 1
+  while (index > 0 && pages[index].start > st.top) index--
+  return { lines, latest, pages, index }
 }
-// Moves the view to the start of the live turn (or the last one).
+
+function startReading(line: number) {
+  st.anchor = st.top = line
+}
+
 function showLatestTurn() {
-  const { starts } = transcript()
-  st.pinned = true
-  st.top = Math.min(starts[starts.length - 1] ?? 0, maxTop())
+  startReading(transcript().latest)
 }
 
 // --- rendering ---------------------------------------------------------------
@@ -264,14 +267,9 @@ const secs = (ms: number) => (ms / 1000).toFixed(1)
 const recordingLine = (source: 'G2' | 'BT', startedAt: number) =>
   `● Recording over ${source} · ${secs(performance.now() - startedAt)}s`
 
-function statusLine(lines: number): string {
-  const step = BODY_LINES - 1
-  const last = maxTop()
-  const total = Math.ceil(last / step) + 1
-  // Screen numbers are approximate (screens overlap by a line); only the last
-  // screen shows total/total, and ↓ means more below.
-  const at = st.top >= last ? total : Math.min(total - 1, Math.ceil(st.top / step) + 1)
-  const pos = lines > BODY_LINES || last > 0 ? `  ${st.top < last ? '↓' : ''}${at}/${total}` : ''
+function statusLine(at: number, total: number): string {
+  const layout = PROFILES[profile]
+  const pos = total > 1 ? `  ${at < total ? '↓' : ''}${at}/${total}` : ''
   if (st.list) return st.list.title
   if (btTest) {
     if (btTest === 'standby') return '○ Ready'
@@ -283,6 +281,10 @@ function statusLine(lines: number): string {
   }
   if (st.ws !== 'open') return `○ G2 Relay offline · ${st.ws}`
   if (!st.page) return '○ ChatGPT page not ready'
+  if (!layout.footer && st.phase !== 'starting' && st.phase !== 'listening') {
+    const notice = noticeLine()
+    if (notice) return notice
+  }
   const turn = st.turns.length + (st.live ? 1 : 0)
   const now = performance.now()
   switch (st.phase) {
@@ -294,6 +296,7 @@ function statusLine(lines: number): string {
         return `■ #${turn} done · ${last?.reply.length ?? 0} ch · ${secs(st.doneAt - st.stoppedAt)}s${tag}${pos}`
       }
       const title = st.title && st.title !== 'ChatGPT' ? `${clip(st.title, 20)} · ` : ''
+      if (!layout.footer && !turn && chatSetup === 'ready') return '● New chat · Hold: talk · 2 taps: menu'
       return `● ${turn ? `${title}Turn ${turn}` : 'New chat'}${tag}${pos}`
     }
     case 'starting':
@@ -320,14 +323,20 @@ function flash(text: string, ms = 2500) {
   }, ms)
 }
 
-function hintLine(): string {
-  if (st.list) return 'Swipe: select · Tap: open · 2 taps: back'
-  if (btTest) return btTest === 'active' ? 'Tap: stop · 2 taps: cancel'
-    : btTest === 'pending' ? '2 taps: cancel' : '2 taps: menu'
+function noticeLine(): string {
   if (st.notice) return st.notice
   if (chatSetup === 'failed') return 'New chat not confirmed · Menu > New chat'
   if (chatSetup === 'opening') return 'Opening new chat…'
   if (st.page && !liveHistoryReceived && st.phase === 'idle') return 'Loading chat…'
+  return ''
+}
+
+function hintLine(): string {
+  if (st.list) return 'Swipe: select · Tap: open · 2 taps: back'
+  if (btTest) return btTest === 'active' ? 'Tap: stop · 2 taps: cancel'
+    : btTest === 'pending' ? '2 taps: cancel' : '2 taps: menu'
+  const notice = noticeLine()
+  if (notice) return notice
   switch (st.phase) {
     case 'starting':
     case 'listening':
@@ -341,6 +350,7 @@ function hintLine(): string {
 }
 
 const shown = { status: '', body: '', hint: '' }
+let pageRevision = 0
 let rendering = false
 let dirty = false
 function render() {
@@ -351,14 +361,19 @@ function render() {
     while (dirty) {
       dirty = false
       if (st.list) break
-      const { lines } = transcript()
-      st.top = Math.max(0, Math.min(st.top, maxTop()))
+      const revision = pageRevision
+      const layout = PROFILES[profile]
+      const { lines, pages, index } = readingPage()
+      const { start, end } = pages[index]
+      st.top = start
       const next = {
-        status: statusLine(lines.length),
-        body: lines.slice(st.top, st.top + BODY_LINES).join('\n'),
-        hint: hintLine(),
+        status: statusLine(index + 1, pages.length),
+        body: btTest && !layout.footer ? hintLine() : lines.slice(start, end).join('\n'),
+        hint: layout.footer ? hintLine() : '',
       }
       for (const [key, ids] of [['body', BODY], ['status', STATUS], ['hint', HINT]] as const) {
+        if (revision !== pageRevision) break // a menu replaced this page during a BLE update
+        if (key === 'hint' && !layout.footer) continue
         if (next[key] === shown[key]) continue
         shown[key] = next[key]
         await bridge.textContainerUpgrade(new TextContainerUpgrade({ ...ids, content: next[key] || ' ' }))
@@ -381,22 +396,33 @@ const MENU: ListPage = {
     { name: 'Chat history', run: () => listChats() },
     { name: 'Refresh', run: () => refresh() },
     { name: 'Jump to latest turn', run: () => showLatestTurn() },
-    { name: 'Go to beginning', run: () => void ((st.top = 0), (st.pinned = false)) },
+    { name: 'Go to beginning', run: () => startReading(0) },
+    { name: 'Display', submenu: displayPage },
     { name: 'Back', run: () => {} },
   ],
 }
 
+function displayPage(): ListPage {
+  const items: ListItem[] = (['standard', 'compact'] as const).map(display => ({
+    name: `${profile === display ? '● ' : ''}${PROFILES[display].name} (${PROFILES[display].lines} lines)`,
+    display,
+  }))
+  items.push({ name: 'Back', submenu: () => MENU })
+  return { title: 'Display', items, parent: MENU }
+}
+
 async function openList(page: ListPage) {
+  pageRevision++
   st.list = page
   await bridge.rebuildPageContainer(
     new RebuildPageContainer({
       containerTotalNum: 3,
-      textObject: [box(STATUS, 0, STATUS_H, 2, false, page.title, 0), box(HINT, 288 - STATUS_H, STATUS_H, 1, false, hintLine(), 0)],
+      textObject: [box(STATUS, 0, STATUS_H, 2, false, page.title), box(HINT, 288 - STATUS_H, STATUS_H, 1, false, hintLine())],
       listObject: [
         new ListContainerProperty({
           xPosition: 0,
           yPosition: STATUS_H,
-          width: 576,
+          width: HUD_WIDTH,
           height: 288 - 2 * STATUS_H,
           borderWidth: 0,
           borderColor: 5,
@@ -415,18 +441,63 @@ async function openList(page: ListPage) {
   )
 }
 
+async function rememberProfile(mode: Profile) {
+  let local = false
+  try {
+    localStorage.setItem(DISPLAY_KEY, mode)
+    local = true
+  } catch {
+    // The SDK store works independently of origin storage.
+  }
+  try {
+    const saved = await bridge.setLocalStorage(DISPLAY_KEY, mode)
+    if (local || saved || await bridge.getLocalStorage(DISPLAY_KEY) === mode) return
+  } catch {
+    // The layout is already active. A failed save only affects relaunch.
+  }
+  if (!local && mode === profile) flash('Display changed for this session only')
+}
+
 async function closeList(pick?: number) {
   const selected = pick === undefined ? undefined : st.list?.items[pick]
+  if (selected && 'submenu' in selected) return openList(selected.submenu())
+  if (pick === undefined && st.list?.parent) return openList(st.list.parent)
   // Exit directly from the list instead of spending a BLE rebuild on a page
   // we are about to close. Keep the list available if the SDK rejects exit.
   if (selected === EXIT_MENU_ITEM) {
     selected.run()
     return
   }
+  const requested = selected && 'display' in selected ? selected.display : profile
+  const revision = ++pageRevision
+  // Keep the list active while rebuilding so a streaming reply cannot send
+  // body updates to a menu. Commit the preference only after the SDK accepts it.
+  const rebuild = (mode: Profile) => bridge.rebuildPageContainer(new RebuildPageContainer(mainPage(mode))).catch(() => false)
+  let next = requested
+  if (!await rebuild(next)) {
+    if (revision !== pageRevision || next === 'standard') return
+    next = 'standard'
+    if (!await rebuild(next)) return
+  }
+  if (revision !== pageRevision) return
+  if (next !== profile) {
+    const { lines, latest, pages, index } = readingPage()
+    const top = pages[index].start
+    const wasAtEnd = top > st.anchor && index === pages.length - 1
+    profile = next
+    // Keep a scrolled reader at the end. Otherwise start the new layout
+    // at exactly the same line, including a question pinned at the top.
+    if (wasAtEnd) {
+      // Don't carry a mid-page layout switch into a new last-page grid.
+      if (st.anchor !== latest) st.anchor = 0
+      st.top = pageRanges(lines, PROFILES[profile].lines, st.anchor).at(-1)!.start
+    } else startReading(top)
+  }
+  if (selected && 'display' in selected && next === requested) void rememberProfile(profile)
   st.list = null
-  await bridge.rebuildPageContainer(new RebuildPageContainer(mainPage()))
   shown.status = shown.body = shown.hint = ''
-  selected?.run()
+  if (selected && 'run' in selected) selected.run()
+  if (next !== requested) flash('Compact unavailable · Using Standard')
   render()
 }
 
@@ -466,7 +537,7 @@ function openChat(c: Chat) {
   st.title = c.title
   st.chat = c.id
   st.cached = false
-  st.top = 0
+  startReading(0)
   send({ t: 'open-chat', id: c.id })
   flash(`Opening: ${clip(c.title, 30)}`, 8000)
 }
@@ -604,7 +675,7 @@ function testUpdate(event: string) {
     btTest = event
     st.turns = []
     st.live = null
-    st.top = 0
+    startReading(0)
     if (event === 'standby') return render()
     if (!ready) return finishBtTest('ended', true)
     btDeadline = setTimeout(() => finishBtTest('blocked', true), 75_000)
@@ -785,7 +856,7 @@ function newChat() {
   liveHistoryReceived = false
   st.turns = []
   st.live = null
-  st.top = 0
+  startReading(0)
   st.title = ''
   st.chat = null
   st.cached = false
@@ -913,9 +984,10 @@ function eventTypeOf(envelope?: { eventType?: OsEventTypeList }): OsEventTypeLis
 }
 
 function scroll(dir: 1 | -1) {
-  // Scrolling back releases the pin; the conversation then ends at the bottom edge.
-  if (dir < 0) st.pinned = false
-  st.top = Math.max(0, Math.min(st.top + dir * (BODY_LINES - 1), maxTop()))
+  const { pages, index } = readingPage()
+  const next = pages[index + dir]
+  if (!next) return
+  st.top = next.start
   render()
 }
 
