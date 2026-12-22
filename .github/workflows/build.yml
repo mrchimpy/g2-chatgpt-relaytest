@@ -1,7 +1,7 @@
 name: Build G2 Relay
 on:
   push:
-    branches: [main, trial/companion-0.6.5]
+    branches: [main]
     paths:
       - 'android/**'
       - 'plugin/**'

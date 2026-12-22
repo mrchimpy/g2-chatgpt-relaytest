@@ -1,5 +1,13 @@
 # English fork build and install
 
+## Plugin 0.6.8 with Android 0.6.5
+
+Plugin 0.6.8 keeps your place when a reply finishes and the phone refreshes the same conversation. If you already have Android 0.6.5, update only the glasses plugin. Your display preference, Bluetooth setup and hold-to-talk controls stay the same.
+
+To check the fix, swipe to page three while a long answer is still arriving. Remember the first visible line. Wait for the answer to finish, then swipe forward to the end and compare the last line with the phone. Repeat on a follow-up. **Jump to latest turn** should still take you to the question.
+
+Android 0.6.5 separately addresses interrupted replies and missing dictation controls. Both fixes await device verification.
+
 ## Android 0.6.5 trial with plugin 0.6.7
 
 This companion trial addresses bug 8. Keep the existing My Relay plugin and display settings. The companion keeps reading an open response even if the page briefly marks an intermediate message complete. It also checks for the Dictate button while waiting for an earlier dictation to close. If the control stays missing, the hold ends with a retry prompt. The app never resends that recording.
@@ -150,7 +158,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.6.7 to beta. Your tester membership is unchanged. If the same build is already uploaded, check it in Even Hub before promoting it. A different build needs a new version.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.6.8 to beta. Your tester membership is unchanged. If the same build is already uploaded, check it in Even Hub before promoting it. A different build needs a new version.
 
 ## Local build
 
