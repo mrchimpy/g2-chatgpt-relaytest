@@ -262,6 +262,46 @@ function showLatestTurn() {
   startReading(transcript().latest)
 }
 
+// A finished reply often gets a second delivery as history when ChatGPT
+// assigns the conversation URL. Explicit navigation still starts at the question.
+function sameCompletedTurn(chat: string | null, turns: Turn[], why: string) {
+  if (st.phase !== 'done' || st.cached || ['new-chat', 'open-chat', 'resync'].includes(why)) return false
+  const prior = st.turns.at(-1)
+  const next = turns.at(-1)
+  if (!prior || !next) return false
+  const question = (t: Turn) => t.user.trim().replace(/\s+/g, ' ')
+  if (question(prior) !== question(next)) return false
+  // A repeated question in a newly appended turn is a new reading target.
+  if (turns.length > st.turns.length) return false
+  if (!prior.user && (!prior.reply || prior.reply !== next.reply)) return false
+  if (st.chat === chat) return true
+  return st.chat === null && typeof chat === 'string' && st.turns.length === 1 &&
+    !!prior.reply && !!next.reply && (next.reply.startsWith(prior.reply) || prior.reply.startsWith(next.reply))
+}
+
+function restoreReadingPosition(before: ReturnType<typeof transcript>) {
+  const { lines, latest } = transcript()
+  // Move the page boundary and the visible row together when earlier lines
+  // rewrap or drop out of the companion's 30-turn history window.
+  const shift = latest - before.latest
+  const oldTop = st.top
+  st.top = Math.max(0, oldTop + shift)
+  st.anchor += shift
+  if (st.anchor < 0 || st.anchor >= lines.length) st.anchor = latest
+
+  // Final formatting can insert a heading above the reader. Use a unique
+  // visible line as a bookmark. Ambiguous or removed lines keep their offset
+  // and readingPage() clamps a shortened answer to its last valid page.
+  const row = before.lines[oldTop]
+  if (oldTop <= before.latest || !row || lines[st.top] === row) return
+  function uniqueIndex(rows: string[], from: number) {
+    const first = rows.indexOf(row, from)
+    return rows.lastIndexOf(row) === first ? first : -1
+  }
+  const moved = uniqueIndex(lines, latest)
+  if (moved >= 0 && uniqueIndex(before.lines, before.latest) === oldTop) startReading(moved)
+}
+
 // --- rendering ---------------------------------------------------------------
 const secs = (ms: number) => (ms / 1000).toFixed(1)
 const recordingLine = (source: 'G2' | 'BT', startedAt: number) =>
@@ -777,13 +817,15 @@ function onMessage(msg: any) {
       if (!msg.page && st.page && busy()) pageLost()
       st.page = !!msg.page
       break
-    case 'history':
+    case 'history': {
       // Mid-turn the live turn is newer than the page's DOM; it arrives again later.
       if (busy()) break
       if (refreshTimer) clearTimeout(refreshTimer)
       refreshTimer = null
       st.notice = ''
-      st.turns = (msg.turns as Turn[]).map(t => ({ user: t.user ?? '', reply: t.reply ?? '', done: true }))
+      const turns = (msg.turns as Turn[]).map(t => ({ user: t.user ?? '', reply: t.reply ?? '', done: true }))
+      const reading = sameCompletedTurn(msg.chat, turns, msg.why) ? transcript() : null
+      st.turns = turns
       st.live = null
       st.title = msg.title ?? ''
       st.chat = msg.chat ?? null
@@ -793,11 +835,13 @@ function onMessage(msg: any) {
         settleChat(msg.chat === null && st.turns.length === 0)
       }
       if (st.phase === 'error') st.phase = 'idle'
-      showLatestTurn()
+      if (reading) restoreReadingPosition(reading)
+      else showLatestTurn()
       void saveCache()
       if (msg.why === 'resync') flash('Chat resynced to phone. Please repeat.', 5000)
       else if (msg.why === 'refresh') flash('Refreshed', 2000)
       break
+    }
     case 'chats':
       st.chats = msg.chats as Chat[]
       st.notice = ''
@@ -821,12 +865,13 @@ function onMessage(msg: any) {
     case 'transcript':
       if (st.live) st.live.user = msg.text
       break
-    case 'reply':
+    case 'reply': {
       if (st.phase === 'listening' || st.phase === 'starting' || !st.live) break
       if (!st.firstReplyAt && msg.text) {
         st.firstReplyAt = performance.now()
         send({ t: 'metric', firstTextAfterStopMs: Math.round(st.firstReplyAt - st.stoppedAt) })
       }
+      const reading = msg.done && st.top > 0 && st.live.reply !== msg.text ? transcript() : null
       st.live.reply = msg.text
       st.phase = msg.done ? 'done' : 'replying'
       if (msg.done) {
@@ -836,9 +881,11 @@ function onMessage(msg: any) {
         st.doneAt = performance.now()
         st.turns.push(st.live)
         st.live = null
+        if (reading) restoreReadingPosition(reading)
         void saveCache()
       }
       break
+    }
   }
   prepareLaunchChat()
   render()

@@ -847,6 +847,15 @@ async function swipe(f, direction) {
   await f.advance(240)
 }
 
+async function streamAnswer(f, reply, user = 'Question') {
+  await beginHold(f, false)
+  await f.advance(1100)
+  await f.textGesture(GESTURE.release)
+  await f.receive({ t: 'transcript', text: user })
+  await f.receive({ t: 'reply', text: reply, done: false })
+  await f.advance(240)
+}
+
 for (const compact of [true, false]) {
   const name = compact ? 'Compact A' : 'Standard'
   const rows = compact ? 9 : 8
@@ -937,6 +946,151 @@ for (const compact of [true, false]) {
     assert.equal(f.display.get('body'), latest)
     assert.match(f.display.get('status'), /↓3\/4$/)
     assertIdle(f)
+  })
+
+  test(name + ' keeps page three through completion, deferred navigation and repeat history', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    await f.ready({ history: FRESH_HISTORY })
+    await streamAnswer(f, rowNumbers(1, rows * 3))
+    await swipe(f, GESTURE.down)
+    await swipe(f, GESTURE.down)
+    const third = rowNumbers(rows * 2, rows * 3 - 1)
+    assert.equal(f.display.get('body'), third)
+    const before = f.updates.length
+    const reply = rowNumbers(1, rows * 4 - 1)
+    await f.receive({ t: 'reply', done: true, text: reply, chat: HISTORY.chat })
+    await f.receive({ t: 'status', s: 'idle', why: 'reply complete' })
+    await f.advance(600)
+    assert.equal(f.display.get('body'), third)
+    for (const why of ['navigated', 'asked', 'glasses connected']) {
+      await f.receive({ ...HISTORY, why, turns: [{ user: 'Question', reply }] })
+      await f.advance(240)
+      assert.equal(f.display.get('body'), third, why)
+      assert.match(f.display.get('status'), /3\/4$/)
+    }
+    assert.ok(!f.updates.slice(before).some(u => u.containerName === 'body'))
+    await swipe(f, GESTURE.down)
+    assert.equal(f.display.get('body'), rowNumbers(rows * 3, rows * 4 - 1))
+    await swipe(f, GESTURE.up)
+    assert.equal(f.display.get('body'), third)
+    await f.gesture(GESTURE.double)
+    await f.select(4) // Jump to latest turn still works.
+    await f.advance(240)
+    assert.match(f.display.get('body'), /^› Question/)
+    assert.equal(f.sent('stop').length, 1)
+    assert.equal(f.sent('start').length, 1)
+  })
+
+  test(name + ' keeps the last swipe when history assigns the first chat ID before repaint', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    await f.ready({ history: FRESH_HISTORY })
+    const reply = rowNumbers(1, rows * 3)
+    await streamAnswer(f, reply)
+    await swipe(f, GESTURE.down)
+    await f.textGesture(GESTURE.down)
+    await f.receive({ t: 'reply', done: true, text: reply, chat: null })
+    await f.receive({ ...HISTORY, why: 'navigated', turns: [{ user: 'Question', reply }] })
+    await f.advance(480)
+    assert.equal(f.display.get('body'), rowNumbers(rows * 2, rows * 3 - 1))
+    await beginHold(f, false)
+    assert.equal(f.sent('start').at(-1).chat, HISTORY.chat)
+  })
+
+  test(name + ' keeps the follow-up page as the companion drops its oldest history turn', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    await f.ready()
+    const earlier = Array.from({ length: 30 }, (_, i) => ({ user: 'Old ' + i, reply: 'Prior answer' }))
+    await f.receive({ ...HISTORY, why: 'open-chat', turns: earlier })
+    await f.advance(240)
+    const reply = rowNumbers(1, 3 * rows)
+    await streamAnswer(f, reply)
+    await swipe(f, GESTURE.down)
+    const second = rowNumbers(rows, 2 * rows - 1)
+    assert.equal(f.display.get('body'), second)
+    await f.receive({ t: 'reply', done: true, text: reply, chat: HISTORY.chat })
+    await f.receive({ ...HISTORY, turns: [...earlier.slice(1), { user: 'Question', reply }] })
+    await f.advance(240)
+    assert.equal(f.display.get('body'), second)
+    await swipe(f, GESTURE.up)
+    assert.equal(f.display.get('body'), '› Question\n' + rowNumbers(1, rows - 1))
+    await swipe(f, GESTURE.down)
+    assert.equal(f.display.get('body'), second)
+  })
+
+  test(name + ' follows a moved row, accepts history corrections and clamps to the last page', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    await f.ready({ history: FRESH_HISTORY })
+    await streamAnswer(f, rowNumbers(1, 4 * rows))
+    await swipe(f, GESTURE.down)
+    await swipe(f, GESTURE.down)
+    const third = f.display.get('body')
+    const final = 'Heading\n' + rowNumbers(1, 4 * rows)
+    await f.receive({ t: 'reply', done: true, text: final, chat: HISTORY.chat })
+    await f.advance(240)
+    assert.equal(f.display.get('body'), third)
+    await f.receive({ ...HISTORY, turns: [{ user: 'Question', reply: rowNumbers(1, 4 * rows) }] })
+    await f.advance(240)
+    assert.equal(f.display.get('body'), third)
+    await f.receive({ ...HISTORY, turns: [{ user: 'Question', reply: rowNumbers(1, rows + 1) }] })
+    await f.advance(240)
+    assert.equal(f.display.get('body'), rowNumbers(rows, rows + 1))
+    assert.match(f.display.get('status'), /2\/2$/)
+  })
+
+  test(name + ' handles a different thread, question or explicit selection as navigation', async t => {
+    for (const change of [{ chat: 'other' }, { user: 'New question' }, { why: 'open-chat' }]) {
+      const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+      await f.ready({ history: FRESH_HISTORY })
+      const reply = rowNumbers(1, rows * 3)
+      await streamAnswer(f, reply)
+      await swipe(f, GESTURE.down)
+      await f.receive({ t: 'reply', done: true, text: reply, chat: HISTORY.chat })
+      const user = change.user ?? 'Question'
+      await f.receive({ ...HISTORY, ...change, turns: [{ user, reply }] })
+      await f.advance(240)
+      assert.equal(f.display.get('body'), '› ' + user + '\n' + rowNumbers(1, rows - 1))
+    }
+  })
+
+  test(name + ' preserves a swipe back to the preceding answer, then starts a new question normally', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    await f.ready()
+    const first = { user: 'First', reply: rowNumbers(1, rows * 2 - 1) }
+    await f.receive({ ...HISTORY, why: 'open-chat', turns: [first] })
+    await f.advance(240)
+    const reply = rowNumbers(101, 100 + 3 * rows)
+    await streamAnswer(f, reply)
+    await swipe(f, GESTURE.up)
+    const old = rowNumbers(rows, 2 * rows - 1)
+    assert.equal(f.display.get('body'), old)
+    await f.receive({ t: 'reply', done: true, text: reply, chat: HISTORY.chat })
+    const turns = [first, { user: 'Question', reply }]
+    await f.receive({ ...HISTORY, turns })
+    await f.advance(240)
+    assert.equal(f.display.get('body'), old)
+    await swipe(f, GESTURE.down)
+    assert.match(f.display.get('body'), /^› Question/)
+    await swipe(f, GESTURE.down)
+    await f.receive({ ...HISTORY, turns: [...turns, { user: 'Question', reply: 'A different turn' }] })
+    await f.advance(240)
+    assert.equal(f.display.get('body'), '› Question\nA different turn')
+  })
+
+  test(name + ' keeps a page chosen while the display menu is up through a history update', async t => {
+    const f = await fixture(t, { storage: compact ? new Map() : standardStorage() })
+    await f.ready({ history: FRESH_HISTORY })
+    const reply = rowNumbers(1, rows * 4)
+    await streamAnswer(f, reply)
+    await swipe(f, GESTURE.down)
+    const body = f.display.get('body')
+    await openDisplay(f)
+    await f.receive({ t: 'reply', done: true, text: reply, chat: HISTORY.chat })
+    await f.receive({ ...HISTORY, why: 'navigated', turns: [{ user: 'Question', reply }] })
+    await f.advance(240)
+    assert.ok(f.menuOpen())
+    await f.select(compact ? 1 : 0)
+    await f.advance(240)
+    assert.equal(f.display.get('body'), body)
   })
 
   test(name + ' holds a streamed page still as the answer grows, then clamps after a correction', async t => {

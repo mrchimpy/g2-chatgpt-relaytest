@@ -2,7 +2,7 @@
 
 Bugs 1–7 were reported on 2026-12-15. Bug 8 was reported on 2026-12-17.
 
-All eight reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** with plugin 0.6.2. Local browser fixtures reproduced failure modes described below. The exact triggers on the glasses still need field confirmation. Scrolling and reading position (2 and 3) are unchanged. Bug 6 concerns thread synchronization. Bug 7 concerns a possible Bluetooth input conflict. Bug 8 records a missing Dictate button after a reply cut off. The effect of the trial on bugs 6–8 is unknown.
+All eight reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** with plugin 0.6.2. Local browser fixtures reproduced failure modes described below. The exact triggers on the glasses still need field confirmation. The 0.6.8 plugin trial targets **3** while retaining the 0.6.7 page boundaries. Bug 6 concerns thread synchronization. Bug 7 concerns a possible Bluetooth input conflict. Bug 8 records a missing Dictate button after a reply cut off. The effect of the Android 0.6.3 trial on bugs 6–8 is unknown.
 
 ## 1. Response completion state desynchronization
 
@@ -26,11 +26,13 @@ All eight reports remain open. The Android 0.6.3 trial targets **1, 4 and 5** wi
 
 ## 3. Reading position resets upon response completion
 
+**Open for device verification in plugin 0.6.8.** Reproduced on December 22, 2026 with the compiled 0.6.7 plugin, SDK 0.0.16 and simulated bridge events. The final reply left page three selected. The subsequent history snapshot called `showLatestTurn()` and returned both profiles to page one. The trial keeps the reader's position when the snapshot describes the same completed turn. It also accounts for a newly assigned chat ID, changes to the visible text and the companion's rolling history window.
+
 - Priority: Medium
 - Frequency: Intermittent; does not occur consistently. Trigger and reproduction rate unknown.
 - Observed: When ChatGPT finishes generating, the response display sometimes jumps to the first page even if the user has already scrolled several pages down.
 - Expected: Preserve the user's reading position across streaming updates and final rendering, including when pagination changes.
-- Investigation: Check completion-triggered rerendering and page-index or reading-anchor resets.
+- Device check — In a fresh chat, swipe twice during a long answer. Remember the first line, wait through completion and the history update, then page forward and back. Repeat on a follow-up. Verify that **Jump to latest turn** still returns to the question and that selecting another chat opens its own latest turn.
 - Acceptance: A user reading a later page stays at the same logical reading position when generation completes, subject to valid content bounds; verify repeatedly.
 
 ## 4. Persistent busy-state lockout
