@@ -25,8 +25,12 @@ test('FaceClaw origin signs R1 turns and recovers a silent page socket via a wor
   await page.context().grantPermissions(['local-network-access'], { origin })
   page.setDefaultTimeout(7000)
   const errors = []
+  const traces = []
   page.on('pageerror', e => errors.push(e.message))
-  page.on('console', msg => { if (msg.type() === 'error') console.error(msg.text()) })
+  page.on('console', msg => {
+    if (msg.type() === 'error') console.error(msg.text())
+    if (msg.text().startsWith('[G2Focus]')) traces.push(msg.text())
+  })
   await page.route('**/*', route => {
     const url = new URL(route.request().url())
     if (url.origin !== origin || !/^\/(index\.html|assets\/[\w.-]+\.js)$/.test(url.pathname)) return route.abort()
@@ -101,6 +105,9 @@ test('FaceClaw origin signs R1 turns and recovers a silent page socket via a wor
     await page.waitForFunction(() => window.hud.status?.includes('Tap: talk'))
     await gesture(0)
     assert.equal((await waitFor('bt-start', turn)).turn, turn)
+    // The second tap starts late in the focus check. The phone's first
+    // response arrives after its original deadline, with no pong.
+    if (turn === 2) await sleep(1000)
     send({ t: 'status', s: 'listening' })
     send({ t: 'bt-audio', turn, levels: [-23] })
     await page.waitForFunction(() => window.hud.status?.includes('Recording over BT'))
@@ -112,7 +119,7 @@ test('FaceClaw origin signs R1 turns and recovers a silent page socket via a wor
       await page.evaluate(() => window.lifecycle('focused'))
       const ping = await waitFor('ping')
       assert.equal(ping.focus, true)
-      send({ t: 'pong', ts: ping.ts })
+      await sleep(1250)
     } else await gesture(0)
     await waitFor(turn === 1 ? 'bt-cancel' : 'bt-stop')
   }
@@ -180,5 +187,10 @@ test('FaceClaw origin signs R1 turns and recovers a silent page socket via a wor
   await page.waitForFunction(() => window.hud.body?.includes('Second answer'))
   assert.equal(received.filter(m => m.t === 'stop').length, 1)
   assert.equal(received.filter(m => m.t === 'reload' || m.t === 'new-chat').length, 0)
+  assert.ok(traces.some(line => line.includes('focus queue ms=')))
+  assert.ok(traces.some(line => line.includes('tap during probe')))
+  assert.ok(traces.some(line => line.includes('backup admitted')))
+  assert.ok(traces.some(line => line.includes('history restored')))
+  assert.doesNotMatch(traces.join('\n'), /Question|First answer|thread|evenhub\.invalid/)
   assert.deepEqual(errors, [])
 })

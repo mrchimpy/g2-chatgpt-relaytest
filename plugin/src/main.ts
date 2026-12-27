@@ -870,10 +870,83 @@ function testUpdate(event: string) {
 
 let probeId = 0
 let probeTimer: ReturnType<typeof setTimeout> | null = null
+let focusSentAt = 0
+let idleScheduled = false
+let idleSentAt: number | null = null
+let originalAnswered = false
+
+// Phone console only. Use fixed event names and elapsed times, never payloads,
+// URLs, account identifiers, pairing material or conversation text.
+function traceFocus(event: string, since?: number) {
+  if (!watchesFocus || closingHud) return
+  const elapsed = since === undefined ? '' : ` ms=${Math.round(performance.now() - since)}`
+  console.log(`[G2Focus] ${event}${elapsed} visibility=${globalThis.document?.visibilityState ?? 'unknown'} away=${away}`)
+}
+
+// FaceClaw drives timers from native code. Compare a browser-queued local
+// message with the socket round trip, even when the host timer still works.
+function checkQueue(label: 'focus' | 'idle', since: number) {
+  if (!watchesFocus || typeof MessageChannel === 'undefined') return
+  try {
+    const { port1, port2 } = new MessageChannel()
+    const close = () => { port1.close(); port2.close() }
+    const cleanup = setTimeout(close, 90_000)
+    port1.onmessage = () => {
+      clearTimeout(cleanup)
+      close()
+      traceFocus(`${label} queue`, since)
+    }
+    port2.postMessage(0)
+  } catch { /* An optional timing check must never block input. */ }
+}
+
+// Take one control sample with no switcher activity required. No retries,
+// microphone access, focus flags, history requests or connection changes.
+function scheduleIdleSample() {
+  if (!watchesFocus || idleScheduled) return
+  idleScheduled = true
+  traceFocus('ready')
+  setTimeout(() => {
+    if (closingHud || btTest || busy() || replacement || resyncing || probeTimer !== null ||
+        st.ws !== 'open' || ws?.readyState !== WebSocket.OPEN || !chatSocket) return
+    idleSentAt = performance.now()
+    traceFocus('idle ping')
+    send({ t: 'ping', ts: 'idle-check' })
+    checkQueue('idle', idleSentAt)
+  }, 70_000)
+}
 
 function clearProbe() {
   if (probeTimer !== null) clearTimeout(probeTimer)
   probeTimer = null
+}
+
+// A tap gets its own budget from the instant it starts, even if the earlier
+// two-second focus check was about to expire. Never cancel a different turn.
+function armProbe(socket: Link, turn?: Turn) {
+  clearProbe()
+  const timer = setTimeout(() => {
+    if (timer !== probeTimer) return
+    probeTimer = null
+    if (ws !== socket || away || closingHud || socket.readyState !== WebSocket.OPEN) return
+    if (capturing || pendingStopIntent) {
+      if (!turn || turn !== st.live) return
+      traceFocus('turn unanswered', captureStartedAt)
+      void stopTalk(false)
+    }
+    traceFocus('focus timeout', focusSentAt)
+    connect(true)
+  }, turn ? 3000 : 2000)
+  probeTimer = timer
+}
+
+function restoreOriginal() {
+  if (closingHud || replacement || st.ws !== 'stalled' || ws?.readyState !== WebSocket.OPEN) return
+  traceFocus('original resync')
+  st.ws = 'open'
+  expectResync()
+  send({ t: 'get-history' })
+  render()
 }
 
 // The switcher can blur a visible window without sending FOREGROUND_EXIT.
@@ -881,6 +954,7 @@ function clearProbe() {
 function loseFocus() {
   if (closingHud || away) return
   away = true
+  traceFocus('blur')
   clearProbe()
   if (btTest) finishBtTest('ended', true)
   else if (capturing || pendingStopIntent) void stopTalk(false)
@@ -889,6 +963,7 @@ function loseFocus() {
 function regainFocus() {
   if (closingHud || !away) return
   away = false
+  traceFocus('focus')
   redraw()
   if (replacement) return
   if (st.ws === 'stalled') return connect(true)
@@ -896,13 +971,10 @@ function regainFocus() {
   if (btTest || !chatSocket || socket?.readyState !== WebSocket.OPEN) return
   // A healthy return never waits for this probe before accepting a tap.
   const ts = ++probeId
+  focusSentAt = performance.now()
+  armProbe(socket)
   send({ t: 'ping', ts, focus: true })
-  probeTimer = setTimeout(() => {
-    probeTimer = null
-    if (ws !== socket || away || closingHud || socket.readyState !== WebSocket.OPEN) return
-    if (capturing || pendingStopIntent) void stopTalk(false)
-    connect(true)
-  }, 2000)
+  checkQueue('focus', focusSentAt)
 }
 
 function retryLater() {
@@ -929,6 +1001,8 @@ function connect(handover = false) {
   // During recovery the original stays joined until the new peer is admitted.
   // Closing the last socket would start the companion's fresh-chat timer.
   if (handover) {
+    traceFocus('backup start')
+    originalAnswered = false
     replacement = socket
     st.ws = 'reconnecting'
     render()
@@ -940,9 +1014,11 @@ function connect(handover = false) {
   function failed() {
     if (closingHud) return
     if (replacement === socket) {
+      traceFocus('backup failed')
       replacement = null
       if (ws?.readyState === WebSocket.OPEN) {
         st.ws = 'stalled'
+        if (originalAnswered) return restoreOriginal()
         render()
         return
       }
@@ -959,6 +1035,7 @@ function connect(handover = false) {
     socket.close()
   }, handover ? 3500 : 9000)
   socket.onopen = () => {
+    if (replacement === socket) traceFocus('backup open')
     if (ws !== socket) return
     hasConnected = true
     st.ws = 'open'
@@ -982,6 +1059,7 @@ function connect(handover = false) {
     if (btTest) return
     if (msg.t === 'bt-challenge') {
       if ((pending || !chatSocket) && !challenged && msg.launch === launchId) {
+        if (pending) traceFocus('backup challenge')
         challenged = true
         void provePlugin(socket, msg.nonce)
       }
@@ -998,6 +1076,7 @@ function connect(handover = false) {
       // Only the broker admits the replacement. A challenge, TCP open or
       // delayed frame is not enough. Retire the old link after changing owner.
       if (msg.t !== 'peer') return
+      traceFocus('backup admitted')
       const previous = ws
       ws = socket
       replacement = null
@@ -1008,26 +1087,28 @@ function connect(handover = false) {
       previous?.close()
     }
     if (msg.t === 'pong') {
-      if (msg.ts === probeId) {
+      if (msg.ts === 'idle-check' && idleSentAt !== null) {
+        traceFocus('idle pong', idleSentAt)
+        idleSentAt = null
+      } else if (msg.ts === probeId) {
+        traceFocus('focus pong', focusSentAt)
         clearProbe()
-        if (!replacement && st.ws === 'stalled') {
-          st.ws = 'open'
-          expectResync()
-          send({ t: 'get-history' })
-          render()
-        }
+        if (replacement) originalAnswered = true
+        else restoreOriginal()
       }
       return
     }
     if (msg.t === 'peer') {
       clearTimeout(deadline)
+      scheduleIdleSample()
       backoff = 1000
       if (!chatSocket) {
         btOffered = offered
         perTurn = dynamic
       }
     }
-    if (msg.t === 'reply' || msg.t === 'status' || msg.t === 'bt-audio' || msg.t === 'bt-abort') clearProbe()
+    if (msg.t === 'reply' || msg.t === 'status' ||
+        ((msg.t === 'bt-audio' || msg.t === 'bt-abort') && msg.turn === btTurn && useBt)) clearProbe()
     if (msg.t === 'bt-fallback') {
       // The signed companion can decline BEFORE it starts dictation. Once
       // either input is active, a route loss always cancels that turn.
@@ -1096,6 +1177,7 @@ function onMessage(msg: any) {
         st.phase = 'done'
         st.live = null
       }
+      if (resyncing) traceFocus('history restored')
       endResync()
       if (refreshTimer) clearTimeout(refreshTimer)
       refreshTimer = null
@@ -1239,6 +1321,11 @@ async function startTalk() {
   render()
   const turn = st.live
 
+  if (probeTimer !== null) {
+    traceFocus('tap during probe', focusSentAt)
+    armProbe(ws, turn)
+  }
+
   // Bound the whole recording, including microphone startup.
   captureLimit = setTimeout(() => {
     if (capturing && st.live === turn) void stopTalk(false)
@@ -1356,6 +1443,14 @@ try {
       else if (type === 'focused') regainFocus()
     })
     watchesFocus = true
+    for (const event of ['visibilitychange', 'freeze', 'resume']) {
+      globalThis.document?.addEventListener?.(event, () => {
+        traceFocus(event)
+        if (!away && (event === 'resume' || (event === 'visibilitychange' && document.visibilityState === 'visible'))) {
+          restoreOriginal()
+        }
+      })
+    }
   }
 } catch {
   // The SDK foreground events still work without optional extensions.

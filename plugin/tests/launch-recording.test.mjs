@@ -46,6 +46,9 @@ async function fixture(t, {
   let releaseStart = null
   let deferNextStart = false
   const timers = new Map()
+  const document = new EventTarget()
+  document.visibilityState = 'visible'
+  const traces = []
   const events = []
   const microphones = []
   const messages = []
@@ -202,7 +205,8 @@ async function fixture(t, {
     location: { href: 'http://plugin.test/' },
     performance: { now: () => now },
     WebSocket: Socket,
-    console: { debug() {}, log() {}, warn() {}, error() {} },
+    document,
+    console: { debug() {}, log(line) { if (String(line).startsWith('[G2Focus]')) traces.push(line) }, warn() {}, error() {} },
     setTimeout: (fn, delay, ...args) => schedule(fn, delay, false, args),
     setInterval: (fn, delay, ...args) => schedule(fn, delay, true, args),
     clearTimeout: id => timers.delete(id),
@@ -225,7 +229,12 @@ async function fixture(t, {
     if (messages.filter(message => message.t === 'new-chat').length > previousNewChats) await receive(FRESH_HISTORY)
   }
   return {
-    events, microphones, frames, shutdowns, sockets, display, updates,
+    events, microphones, frames, shutdowns, sockets, display, updates, traces,
+    async browser(type, visibility = 'visible') {
+      document.visibilityState = visibility
+      document.dispatchEvent(new Event(type))
+      await flush()
+    },
     async focus(type) { lifecycle?.({ type }); await flush() },
     page: () => currentPage,
     items: () => currentPage.listObject[0].itemContainer.itemName,
@@ -1692,6 +1701,65 @@ test('returning to a finished reply keeps the page that was visible while it str
   assert.equal(f.sent('cancel').length, 0)
 })
 
+test('BT tap 1958 ms after focus gets time to start even with a delayed pong', async t => {
+  const f = await authenticated(t, new Map(), FRESH_HISTORY, true)
+  await f.receive({ ...HISTORY, turns: [{ user: 'First', reply: 'Answer' }, { user: 'Second', reply: 'More' }] })
+  await f.focus('blurred')
+  await f.advance(60_178)
+  await f.focus('focused')
+  await f.advance(1958)
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('bt-start')[0].chat, HISTORY.chat)
+  await f.advance(43)
+  assert.equal(f.sent('bt-cancel').length, 0)
+  assert.equal(f.sockets.length, 1)
+  await f.advance(235)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.advance(594)
+  await packet(f) // 972 ms from tap to first verified input
+  await f.advance(2200)
+  assert.match(f.display.get('status'), /Recording over BT/)
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('bt-stop').length, 1)
+  assert.equal(f.sent('bt-cancel').length, 0)
+  assert.equal(f.sockets.length, 1)
+})
+
+test('a late G2 fallback can arrive after the original focus deadline', async t => {
+  const f = await authenticated(t, new Map(), FRESH_HISTORY, true)
+  await f.focus('blurred')
+  await f.focus('focused')
+  await f.advance(1999)
+  await f.gesture(GESTURE.tap)
+  await f.advance(1100)
+  await f.receive({ t: 'bt-fallback', turn: 1 })
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.advance(2600)
+  assert.match(f.display.get('status'), /Recording over G2/)
+  assert.equal(f.sockets.length, 1)
+  await f.gesture(GESTURE.double)
+  assert.equal(f.sent('cancel').length, 1)
+  assert.equal(f.sent('bt-cancel').length + f.sent('stop').length, 0)
+})
+
+test('a second blur cancels immediately and the old probe cannot stop a newer BT turn', async t => {
+  const f = await authenticated(t, new Map(), FRESH_HISTORY, true)
+  await f.focus('blurred')
+  await f.focus('focused')
+  await f.advance(1958)
+  await f.gesture(GESTURE.tap)
+  await f.focus('blurred')
+  assert.equal(f.sent('bt-cancel').length, 1)
+  await refocus(f)
+  await beginRecording(f, true, 2)
+  await f.advance(3200)
+  assert.equal(f.sockets.length, 1)
+  assert.match(f.display.get('status'), /Recording over BT/)
+  await f.gesture(GESTURE.double)
+  assert.equal(f.sent('bt-cancel').length, 2)
+  assert.equal(f.sent('bt-stop').length, 0)
+})
+
 test('switcher trace: an immediate tap and a silent replacement cannot drop the chat or replay a recording', async t => {
   const f = await authenticated(t, new Map(), FRESH_HISTORY, true)
   const original = f.sockets[0]
@@ -1708,7 +1776,10 @@ test('switcher trace: an immediate tap and a silent replacement cannot drop the 
   await f.gesture(GESTURE.tap)
   assert.equal(f.sent('bt-start').length, 1)
   // Android received bt-start but neither its pong nor its fallback reached us.
-  await f.advance(1200)
+  await f.advance(2999)
+  assert.equal(f.sockets.length, 1)
+  assert.equal(f.sent('bt-cancel').length, 0)
+  await f.advance(1)
   assert.equal(f.sockets.length, 2)
   assert.equal(f.sent('bt-cancel').length, 1)
   assert.equal(original.readyState, 1)
@@ -1730,6 +1801,90 @@ test('switcher trace: an immediate tap and a silent replacement cannot drop the 
   await f.gesture(GESTURE.tap)
   assert.equal(f.sent('bt-start').length, 2)
   assert.equal(f.sent('bt-start').at(-1).chat, HISTORY.chat)
+})
+
+test('the idle sample cannot cancel a focus check, reconnect or start audio', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await f.browser('visibilitychange', 'hidden')
+  await f.advance(70_000)
+  const [sample] = f.sent('ping')
+  assert.deepEqual(sample, { t: 'ping', ts: 'idle-check' })
+  await f.advance(8000)
+  assert.equal(f.sockets.length, 1)
+  assert.equal(f.sent('get-history').length, 1)
+  await f.focus('blurred')
+  await f.focus('focused')
+  await f.receive({ t: 'pong', ts: sample.ts })
+  await f.advance(2000)
+  assert.equal(f.sockets.length, 2)
+  assertIdle(f)
+  assert.match(f.traces.join('\n'), /idle pong ms=8000/)
+})
+
+test('idle check is once per launch, absent on stock and skipped during dictation', async t => {
+  for (const mode of ['stock', 'recording', 'idle']) {
+    const f = await fixture(t, { faceClaw: mode !== 'stock' })
+    await f.ready({ history: FRESH_HISTORY })
+    await f.advance(69_500)
+    if (mode === 'recording') await beginRecording(f, false)
+    await f.advance(72_000)
+    assert.equal(f.sent('ping').length, mode === 'idle' ? 1 : 0)
+    assert.equal(f.sockets.length, 1)
+    if (mode === 'stock') assert.equal(f.traces.length, 0)
+  }
+})
+
+test('a pong while the worker is starting is usable if the worker never opens', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await f.focus('blurred')
+  await f.focus('focused')
+  await f.advance(2300)
+  const first = f.sockets[0]
+  first.receive({ t: 'pong', ts: f.sent('ping')[0].ts })
+  await f.advance(3800)
+  assert.equal(first.readyState, 1)
+  assert.equal(f.sent('get-history').length, 2)
+  first.receive(HISTORY)
+  await f.advance(250)
+  await f.gesture(GESTURE.tap)
+  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: HISTORY.chat }])
+})
+
+test('foreground recovery preserves both replies and requires a fresh tap to use BT', async t => {
+  const f = await authenticated(t, new Map(), FRESH_HISTORY, true)
+  const history = { ...HISTORY, turns: [{ user: 'Alpha', reply: 'Bravo' }, { user: 'Charlie', reply: 'Delta' }] }
+  await f.receive(history)
+  await f.focus('blurred')
+  await f.focus('focused')
+  await f.advance(1958)
+  await f.gesture(GESTURE.tap)
+  await f.advance(7000)
+  assert.equal(f.sent('bt-cancel').length, 1)
+  await f.browser('resume')
+  await f.browser('visibilitychange')
+  const first = f.sockets[0]
+  assert.equal(f.sent('get-history').length, 2, 'resume works even without the pong')
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('bt-start').length, 1, 'wait for history before trusting a stalled socket')
+  first.receive({ t: 'pong', ts: f.sent('ping')[0].ts })
+  await f.advance(100)
+  assert.equal(f.sent('get-history').length, 2)
+  first.receive(history)
+  await f.advance(400)
+  assert.match(f.display.get('body'), /Delta/)
+  assert.equal(f.sent('bt-start').length, 1)
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('bt-start')[1].chat, HISTORY.chat)
+  first.receive({ t: 'status', s: 'listening' })
+  first.receive({ t: 'bt-audio', turn: 2, levels: [-22] })
+  await f.advance(1400)
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('bt-stop').length, 1)
+  assert.equal(f.sent('new-chat').length, 0)
+  assert.match(f.traces.join('\n'), /resume/)
+  assert.doesNotMatch(f.traces.join('\n'), /Alpha|Bravo|Charlie|Delta|live-chat|Live chat/)
 })
 
 test('an actual fallback receipt proves return traffic even if the pong was missed', async t => {
