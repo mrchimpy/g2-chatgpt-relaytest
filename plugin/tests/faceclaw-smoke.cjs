@@ -9,7 +9,7 @@ const path = require('node:path')
 const { chromium } = require('playwright')
 const { WebSocketServer } = require('ws')
 
-test('FaceClaw origin signs the launch and routes distinct R1 taps through the bundled SDK', { timeout: 30000 }, async t => {
+test('FaceClaw origin signs R1 turns and recovers a silent page socket via a worker', { timeout: 48000 }, async t => {
   const origin = 'https://org.example-2.myrelay.evenhub.invalid'
   const server = new WebSocketServer({ host: '127.0.0.1', port: 8777 })
   t.after(() => {
@@ -33,6 +33,18 @@ test('FaceClaw origin signs the launch and routes distinct R1 taps through the b
     return route.fulfill({ path: path.join(__dirname, '../dist', url.pathname) })
   })
   await page.addInitScript(() => {
+    // Simulate the observed one-way stall. Leave outbound frames, the
+    // FaceClaw bridge and timers working. The worker has its own global.
+    window.silent = false
+    const OriginalSocket = window.WebSocket
+    window.WebSocket = class extends OriginalSocket {
+      constructor(...args) {
+        super(...args)
+        for (const type of ['open', 'message']) this.addEventListener(type, e => {
+          if (window.silent) e.stopImmediatePropagation()
+        })
+      }
+    }
     window.hud = {}
     window.micCalls = 0
     window.getFaceclawExtensions = () => ({
@@ -52,13 +64,15 @@ test('FaceClaw origin signs the launch and routes distinct R1 taps through the b
   })
   const connected = once(server, 'connection')
   await page.goto(origin + '/index.html?lines=9')
-  const [socket, request] = await connected
+  let [socket, request] = await connected
   assert.equal(request.headers.origin, origin)
   const launch = new URL(request.url, origin).searchParams.get('launch')
   const nonce = randomBytes(24).toString('hex')
   const send = message => socket.send(JSON.stringify(message))
   const received = []
-  socket.on('message', bytes => received.push(JSON.parse(bytes.toString())))
+  const frames = []
+  const observe = (bytes, binary) => binary ? frames.push(bytes) : received.push(JSON.parse(bytes.toString()))
+  socket.on('message', observe)
   const waitFor = async (type, count = 1) => {
     for (let i = 0; i < 250; i++) {
       const message = received.filter(m => m.t === type)[count - 1]
@@ -105,5 +119,66 @@ test('FaceClaw origin signs the launch and routes distinct R1 taps through the b
   assert.deepEqual(received.filter(m => /^(bt-)?(start|stop|cancel)$/.test(m.t)).map(m => [m.t, m.turn]),
     [['bt-start', 1], ['bt-cancel', 1], ['bt-start', 2], ['bt-stop', 2]])
   assert.equal(await page.evaluate(() => window.micCalls), 0)
+  send({ t: 'transcript', text: 'Question' })
+  send({ t: 'reply', text: 'First answer', chat: 'thread', done: true })
+  await page.waitForFunction(() => window.hud.body?.includes('First answer'))
+  const prior = socket
+  const closed = once(prior, 'close')
+  const replacing = once(server, 'connection')
+  await page.evaluate(() => {
+    window.lifecycle('blurred')
+    window.lifecycle('hidden')
+    window.silent = true
+    window.lifecycle('visible')
+    window.lifecycle('focused')
+  })
+  const probe = await waitFor('ping', 2)
+  send({ t: 'pong', ts: probe.ts })
+  await sleep(844)
+  await gesture(0)
+  const dropped = await waitFor('bt-start', 3)
+  send({ t: 'bt-fallback', turn: dropped.turn })
+  const [replacement, reconnect] = await replacing
+  assert.equal(prior.readyState, 1, 'must keep a chat peer while reconnecting')
+  assert.equal(reconnect.headers.origin, origin)
+  const params = new URL(reconnect.url, origin).searchParams
+  assert.equal(params.get('launch'), launch)
+  assert.equal(params.get('resume'), '1')
+  socket = replacement
+  socket.on('message', observe)
+  const challenge = randomBytes(24).toString('hex')
+  send({ t: 'bt-challenge', launch, nonce: challenge })
+  const renewed = await waitFor('bt-proof', 2)
+  assert.equal(renewed.key, proof.key)
+  assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, Buffer.from(renewed.proof, 'hex'),
+    Buffer.from('g2-bt-v1|' + launch + '|' + challenge)))
+  assert.equal(prior.readyState, 1)
+  send({ t: 'bt-input', launch, perTurn: true })
+  send({ t: 'peer', page: true, glasses: true })
+  await closed
+  await waitFor('get-history', 2)
+  send({ t: 'history', why: 'asked', chat: 'thread', turns: [{ user: 'Question', reply: 'First answer restored' }] })
+  await page.waitForFunction(() => window.hud.body?.includes('First answer restored'))
+  assert.equal(received.filter(m => m.t === 'bt-start').length, 3, 'no replay of the lost tap')
+  await gesture(0)
+  const next = await waitFor('bt-start', 4)
+  assert.equal(next.chat, 'thread')
+  send({ t: 'bt-fallback', turn: next.turn })
+  assert.equal((await waitFor('start')).chat, 'thread')
+  send({ t: 'status', s: 'listening' })
+  await page.waitForFunction(() => window.hud.status?.includes('Recording over G2'))
+  await page.evaluate(() => window._listenEvenAppMessage({
+    type: 'listen_even_app_data', method: 'evenHubEvent',
+    data: { type: 'audioEvent', jsonData: { audioPcm: [1, 0, 2, 0], direction: null, speakerRole: 'unknown' } },
+  }))
+  await sleep(900)
+  await gesture(0)
+  await waitFor('stop')
+  assert.deepEqual(frames, [Buffer.from([1, 0, 2, 0])])
+  send({ t: 'transcript', text: 'Follow up' })
+  send({ t: 'reply', text: 'Second answer', chat: 'thread', done: true })
+  await page.waitForFunction(() => window.hud.body?.includes('Second answer'))
+  assert.equal(received.filter(m => m.t === 'stop').length, 1)
+  assert.equal(received.filter(m => m.t === 'reload' || m.t === 'new-chat').length, 0)
   assert.deepEqual(errors, [])
 })

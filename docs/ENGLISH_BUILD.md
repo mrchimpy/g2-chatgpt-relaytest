@@ -1,6 +1,8 @@
 # English fork build and install
 
-## FaceClaw trial · Plugin 0.6.10 with Android 0.6.7
+## FaceClaw trial · Plugin 0.6.11 with Android 0.6.7
+
+For the 0.6.10 → 0.6.11 update, keep the existing Android 0.6.7 installation and its pairing. Close My Relay fully before installing the new EHPK through FaceClaw. Skip the Android setup steps if already paired.
 
 This branch uses tap controls on both FaceClaw and the Even host. Opening My Relay prepares the chat and leaves both microphones idle. A single tap starts recording. Wait for **Recording over BT** or **Recording over G2**, speak, then tap once to send. Double-tap while recording to discard the turn. Outside recording, double-tap opens the menu with Exit selected. Hold and release have no relay action. Swiping, the Compact A layout and reading position work as in 0.6.8.
 
@@ -18,9 +20,8 @@ This branch uses tap controls on both FaceClaw and the Even host. Opening My Rel
 
 - Open the switcher while idle, return and tap once. Confirm recording starts without a new chat. Repeat while preparing and while recording. Both should discard the unsent prompt and leave the next tap ready.
 - Switch away just after sending, then while reading a long streaming reply. Return and confirm the answer and scroll position are preserved. Ask a follow-up in the same chat.
-- A return triggers a background connection check. A silent socket gets a new connection under the same launch ID. A new connection must prove the pairing again. Dictation preparation times out after 15 seconds. Nothing automatically retries a recording.
+- A return triggers a background connection check. If return traffic stops for two seconds, My Relay tries a second connection on a separate Web Worker when supported. The original remains open until the new connection receives the broker's peer notice. Both use the same launch ID. The new connection proves pairing again. A tap interrupted by this process is cancelled. Wait for recovery and tap again to record. If both links stall, bring FaceClaw to the foreground on the phone and tap once to retry the connection. Dictation preparation times out after 15 seconds. Nothing automatically retries a recording.
 - If needed, capture only the microphone and turn logs with `adb -s SERIAL logcat -v time G2RelayMic:I G2RelayTurn:I '*:S'`. Replace `SERIAL` with the chosen entry from `adb devices`.
-
 - With earbuds connected, tap once and wait for **Recording over BT**. Pause for several seconds, then tap again. Confirm one prompt arrives in ChatGPT. Double-tap during the next recording and verify that the prompt is discarded and the menu stays closed.
 - Disconnect the headset between turns and repeat with **Recording over G2**. Reconnect the headset and check for **Recording over BT** in the same chat. Check a follow-up and scroll through a long reply as it finishes. Double-tap while idle and tap Exit.
 - A recording under 0.8 seconds or one left open for 60 seconds is cancelled. Silence never submits a message. A host notification that the plugin left the foreground cancels an unsent recording. A reply already submitted continues normally.

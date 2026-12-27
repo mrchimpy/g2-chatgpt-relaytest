@@ -326,6 +326,8 @@ function statusLine(at: number, total: number): string {
     if (btTest === 'blocked') return '× BT mic unavailable'
     return '○ Recording stopped'
   }
+  if (st.ws === 'stalled') return 'Open FaceClaw on phone · Tap to retry'
+  if (st.ws === 'reconnecting' || (resyncing && st.page && !busy())) return '○ Reconnecting…'
   if (st.ws !== 'open') return `○ G2 Relay offline · ${st.ws}`
   if (!st.page) return '○ ChatGPT page not ready'
   if (!layout.footer && st.phase !== 'starting' && st.phase !== 'listening') {
@@ -667,7 +669,101 @@ async function loadCache() {
 }
 
 // --- broker connection -----------------------------------------------------
-let ws: WebSocket | null = null
+// Keep the ordinary connection on the page. If the page can still send but
+// sees no inbound events, try the same loopback broker on a separate Web
+// Worker event loop. Signing, pairing, audio ownership and UI stay here.
+type Link = {
+  readyState: number
+  onopen: ((event: Event) => void) | null
+  onmessage: ((event: MessageEvent) => void) | null
+  onclose: ((event: CloseEvent) => void) | null
+  send(data: string | BufferSource): void
+  close(): void
+}
+
+// Self-contained because it is compiled into the EHPK as a blob worker.
+function runRelaySocket() {
+  let socket: WebSocket | null = null
+  globalThis.onmessage = ({ data }) => {
+    if (!socket) {
+      socket = new WebSocket(data)
+      socket.onopen = () => globalThis.postMessage({ open: true })
+      socket.onmessage = e => {
+        if (typeof e.data === 'string') globalThis.postMessage({ message: e.data })
+      }
+      socket.onclose = e => globalThis.postMessage({ closed: e.code })
+    } else if (socket.readyState === WebSocket.OPEN) socket.send(data)
+  }
+}
+
+function recoveryLink(url: string): Link {
+  if (!watchesFocus || typeof Worker === 'undefined' || !BROKER.startsWith('ws://127.0.0.1:8777/')) {
+    return new WebSocket(url)
+  }
+  let source: string | undefined
+  try {
+    source = URL.createObjectURL(new Blob(['(', runRelaySocket.toString(), ')()'], { type: 'text/javascript' }))
+    const worker = new Worker(source)
+    function finish(code: number) {
+      if (link.readyState === WebSocket.CLOSED) return
+      link.readyState = WebSocket.CLOSED
+      worker.terminate()
+      link.onclose?.(new CloseEvent('close', { code }))
+    }
+    const link: Link = {
+      readyState: WebSocket.CONNECTING,
+      onopen: null, onclose: null, onmessage: null,
+      send: data => worker.postMessage(data),
+      close: () => finish(1000),
+    }
+    worker.onerror = event => { event.preventDefault(); finish(1006) }
+    worker.onmessage = ({ data }) => {
+      if (link.readyState === WebSocket.CLOSED) return
+      if (data.open) {
+        link.readyState = WebSocket.OPEN
+        link.onopen?.(new Event('open'))
+      } else if (data.closed !== undefined) finish(data.closed)
+      else link.onmessage?.(new MessageEvent('message', { data: data.message }))
+    }
+    worker.postMessage(url)
+    return link
+  } catch {
+    return new WebSocket(url)
+  } finally {
+    if (source) URL.revokeObjectURL(source)
+  }
+}
+
+let ws: Link | null = null
+let replacement: Link | null = null
+let recoveringReply = false
+let resyncing = false
+let syncDeadline: ReturnType<typeof setTimeout> | null = null
+
+function endResync() {
+  if (syncDeadline !== null) clearTimeout(syncDeadline)
+  syncDeadline = null
+  resyncing = false
+  recoveringReply = false
+}
+
+function expectResync() {
+  endResync()
+  resyncing = true
+  liveHistoryReceived = false
+  recoveringReply = st.phase === 'waiting' || st.phase === 'replying'
+  // During generation the browser deliberately defers the history. An
+  // idle page must actually send its snapshot before enabling another tap.
+  if (!recoveringReply) {
+    syncDeadline = setTimeout(() => {
+      endResync()
+      if (!liveHistoryReceived && st.ws === 'open' && st.page) {
+        st.ws = 'stalled'
+        render()
+      }
+    }, 8000)
+  }
+}
 let backoff = 1000
 const send = (obj: Record<string, unknown>) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(obj))
 
@@ -690,7 +786,7 @@ const IDENTITY_KEY = 'chatrelay.bt-key-v1'
 // Only the local companion can ask for this proof, once before the first peer.
 // A private key stays in the plugin's storage, outside the connection URL.
 const hex = (bytes: ArrayBuffer) => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('')
-async function provePlugin(socket: WebSocket, nonce: string) {
+async function provePlugin(socket: Link, nonce: string) {
   if (!/^[a-f0-9]{48}$/.test(nonce) || !BROKER.startsWith('ws://127.0.0.1:8777/')) return
   let response: Record<string, unknown> = { t: 'bt-proof' }
   try {
@@ -716,7 +812,8 @@ async function provePlugin(socket: WebSocket, nonce: string) {
   } catch {
     // Unavailable crypto or storage keeps this launch on the normal G2 path.
   }
-  if (socket === ws && !closingHud && !chatSocket && !btTest) send(response)
+  if ((socket === replacement || (socket === ws && !chatSocket)) && !closingHud && !btTest &&
+      socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(response))
 }
 
 function liveAudio(msg: any) {
@@ -793,89 +890,149 @@ function regainFocus() {
   if (closingHud || !away) return
   away = false
   redraw()
+  if (replacement) return
+  if (st.ws === 'stalled') return connect(true)
   const socket = ws
   if (btTest || !chatSocket || socket?.readyState !== WebSocket.OPEN) return
-  // Probe in the background. A tap never waits for the pong. Only replace a
-  // silent connection, keeping the launch ID for the companion's exit grace.
+  // A healthy return never waits for this probe before accepting a tap.
   const ts = ++probeId
   send({ t: 'ping', ts, focus: true })
   probeTimer = setTimeout(() => {
     probeTimer = null
     if (ws !== socket || away || closingHud || socket.readyState !== WebSocket.OPEN) return
     if (capturing || pendingStopIntent) void stopTalk(false)
-    if (busy()) pageLost()
-    ws = null
-    socket.close()
-    st.ws = 'connecting'
-    st.page = false
-    connect()
-    render()
+    connect(true)
   }, 2000)
 }
 
-function connect() {
-  clearProbe()
+function retryLater() {
+  endResync()
   liveHistoryReceived = false
-  chatSocket = btOffered = perTurn = useBt = false
-  const socket = new WebSocket(`${BROKER}&bt=1&route=turn&launch=${launchId}&resume=${hasConnected ? 1 : 0}`)
+  st.ws = `retry in ${backoff / 1000}s`
+  st.page = false
+  if (chatSetup === 'opening') settleChat(false)
+  if (busy()) pageLost()
+  render()
+  setTimeout(() => connect(), backoff)
+  backoff = Math.min(backoff * 2, 10_000)
+}
+
+function connect(handover = false) {
+  if (closingHud || replacement) return
+  clearProbe()
+  const url = `${BROKER}&bt=1&route=turn&launch=${launchId}&resume=${hasConnected ? 1 : 0}`
+  const socket: Link = handover ? recoveryLink(url) : new WebSocket(url)
   let challenged = false
-  ws = socket
-  socket.binaryType = 'arraybuffer'
+  let offered = false
+  let dynamic = false
+  // Never let a socket waiting for onopen, proof or peer monopolize the HUD.
+  // During recovery the original stays joined until the new peer is admitted.
+  // Closing the last socket would start the companion's fresh-chat timer.
+  if (handover) {
+    replacement = socket
+    st.ws = 'reconnecting'
+    render()
+  } else {
+    liveHistoryReceived = false
+    chatSocket = btOffered = perTurn = useBt = false
+    ws = socket
+  }
+  function failed() {
+    if (closingHud) return
+    if (replacement === socket) {
+      replacement = null
+      if (ws?.readyState === WebSocket.OPEN) {
+        st.ws = 'stalled'
+        render()
+        return
+      }
+    } else if (ws === socket) {
+      ws = null
+      clearProbe()
+      if (btTest) return finishBtTest('lost')
+      if (replacement) return
+    } else return
+    retryLater()
+  }
+  const deadline = setTimeout(() => {
+    failed()
+    socket.close()
+  }, handover ? 3500 : 9000)
   socket.onopen = () => {
     if (ws !== socket) return
     hasConnected = true
-    backoff = 1000
     st.ws = 'open'
     render()
   }
-  socket.onclose = ev => {
-    if (ws !== socket || closingHud) return
-    clearProbe()
-    if (btTest) return finishBtTest('lost')
-    if (chatSetup === 'opening') settleChat(false)
-    liveHistoryReceived = false
-    st.ws = `retry in ${backoff / 1000}s`
-    console.debug(`[relay] broker closed ${ev.code}`)
-    st.page = false
-    // A closed socket cannot deliver cancel. Invalidate the local turn so a
-    // pending microphone-stop call cannot leave us waiting after reconnect.
-    if (busy()) pageLost()
-    render()
-    setTimeout(connect, backoff)
-    backoff = Math.min(backoff * 2, 10_000)
+  socket.onclose = () => {
+    clearTimeout(deadline)
+    failed()
   }
   socket.onmessage = ev => {
-    if (ws !== socket || socket.readyState !== WebSocket.OPEN || closingHud || typeof ev.data !== 'string') return
+    const pending = replacement === socket
+    if ((!pending && ws !== socket) || socket.readyState !== WebSocket.OPEN || closingHud || typeof ev.data !== 'string') return
     const msg = JSON.parse(ev.data)
-    if (msg.t === 'pong') {
-      if (msg.ts === probeId) clearProbe()
-      return
-    }
-    // A live reply or input acknowledgement also proves the link works.
-    if (msg.t === 'reply' || msg.t === 'status' || msg.t === 'bt-audio') clearProbe()
     if (msg.t === 'bt-check') {
-      if (msg.launch === launchId) testUpdate(msg.event)
+      if (!pending && msg.launch === launchId) {
+        clearTimeout(deadline)
+        testUpdate(msg.event)
+      }
       return
     }
     if (btTest) return
     if (msg.t === 'bt-challenge') {
-      if (!chatSocket && !challenged && msg.launch === launchId) {
+      if ((pending || !chatSocket) && !challenged && msg.launch === launchId) {
         challenged = true
         void provePlugin(socket, msg.nonce)
       }
       return
     }
     if (msg.t === 'bt-input') {
-      if (challenged && !chatSocket && msg.launch === launchId) {
-        btOffered = true
-        perTurn = msg.perTurn === true
+      if (challenged && (pending || !chatSocket) && msg.launch === launchId) {
+        offered = true
+        dynamic = msg.perTurn === true
       }
       return
     }
+    if (pending) {
+      // Only the broker admits the replacement. A challenge, TCP open or
+      // delayed frame is not enough. Retire the old link after changing owner.
+      if (msg.t !== 'peer') return
+      const previous = ws
+      ws = socket
+      replacement = null
+      chatSocket = false
+      st.ws = 'open'
+      st.page = false
+      expectResync()
+      previous?.close()
+    }
+    if (msg.t === 'pong') {
+      if (msg.ts === probeId) {
+        clearProbe()
+        if (!replacement && st.ws === 'stalled') {
+          st.ws = 'open'
+          expectResync()
+          send({ t: 'get-history' })
+          render()
+        }
+      }
+      return
+    }
+    if (msg.t === 'peer') {
+      clearTimeout(deadline)
+      backoff = 1000
+      if (!chatSocket) {
+        btOffered = offered
+        perTurn = dynamic
+      }
+    }
+    if (msg.t === 'reply' || msg.t === 'status' || msg.t === 'bt-audio' || msg.t === 'bt-abort') clearProbe()
     if (msg.t === 'bt-fallback') {
       // The signed companion can decline BEFORE it starts dictation. Once
       // either input is active, a route loss always cancels that turn.
       if (perTurn && useBt && msg.turn === btTurn && capturing && !inputReady && st.phase === 'starting' && st.live) {
+        clearProbe()
         useBt = false
         void startGlasses(st.live)
       }
@@ -917,6 +1074,7 @@ function onMessage(msg: any) {
     case 'peer':
       if (msg.page && !st.page) send({ t: 'get-history' })
       if (!msg.page) {
+        endResync()
         liveHistoryReceived = false
         if (chatSetup === 'opening') settleChat(false)
       }
@@ -925,13 +1083,25 @@ function onMessage(msg: any) {
       st.page = !!msg.page
       break
     case 'history': {
-      // Mid-turn the live turn is newer than the page's DOM; it arrives again later.
-      if (busy()) break
+      // Android defers asked history until a submitted turn finishes. If its
+      // final event was missed during a handover, adopt the matching snapshot.
+      let recovered: ReturnType<typeof transcript> | null = null
+      if (busy()) {
+        if (!recoveringReply || msg.why !== 'asked' || !st.live ||
+            (st.phase !== 'waiting' && st.phase !== 'replying')) break
+        const last = msg.turns?.at(-1)
+        if (!last?.reply || (st.chat && msg.chat !== st.chat) ||
+            (st.live.user ? last.user !== st.live.user : msg.turns.length <= st.turns.length)) break
+        recovered = transcript()
+        st.phase = 'done'
+        st.live = null
+      }
+      endResync()
       if (refreshTimer) clearTimeout(refreshTimer)
       refreshTimer = null
       st.notice = ''
       const turns = (msg.turns as Turn[]).map(t => ({ user: t.user ?? '', reply: t.reply ?? '', done: true }))
-      const reading = sameCompletedTurn(msg.chat, turns, msg.why) ? transcript() : null
+      const reading = recovered ?? (sameCompletedTurn(msg.chat, turns, msg.why) ? transcript() : null)
       st.turns = turns
       st.live = null
       st.title = msg.title ?? ''
@@ -959,6 +1129,10 @@ function onMessage(msg: any) {
       if (msg.s === 'error') {
         if (chatSetup === 'opening') settleChat(false)
         interruptCapture()
+        if (recoveringReply) {
+          endResync()
+          liveHistoryReceived = true
+        }
         st.notice = ''
         st.phase = 'error'
         st.detail = errorText(String(msg.error ?? 'Unknown error'))
@@ -982,6 +1156,12 @@ function onMessage(msg: any) {
       st.live.reply = msg.text
       st.phase = msg.done ? 'done' : 'replying'
       if (msg.done) {
+        if (recoveringReply) {
+          // The new link delivered completion itself. The reply has the live
+          // chat ID even if the deferred history has not arrived yet.
+          endResync()
+          liveHistoryReceived = true
+        }
         if ('chat' in msg) st.chat = msg.chat
         send({ t: 'metric', doneAfterStopMs: Math.round(performance.now() - st.stoppedAt), replyChars: msg.text.length, lines: wrap(msg.text).length })
         st.live.done = true
@@ -1044,6 +1224,7 @@ async function startTalk() {
   if (st.ws !== 'open' || ws?.readyState !== WebSocket.OPEN || !st.page) return render()
   if (chatSetup !== 'ready' || !liveHistoryReceived || st.chat === undefined) return render()
 
+  endResync()
   capturing = true
   useBt = btOffered
   inputReady = false
@@ -1222,6 +1403,7 @@ bridge.onEvenHubEvent(event => {
     case OsEventTypeList.DOUBLE_CLICK_EVENT:
       return void (talking ? stopTalk(false) : openList(MENU))
     case OsEventTypeList.CLICK_EVENT:
+      if (st.ws === 'stalled') return connect(true)
       // The host already distinguishes single and double taps. While the SDK
       // closes the mic the phase still says talking, but capture has ended.
       if (talking) {
