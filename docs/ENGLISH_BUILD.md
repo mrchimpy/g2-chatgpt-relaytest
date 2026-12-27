@@ -1,5 +1,25 @@
 # English fork build and install
 
+## FaceClaw trial · Plugin 0.6.9 with Android 0.6.6
+
+This branch uses tap controls on both FaceClaw and the Even host. Opening My Relay prepares the chat and leaves both microphones idle. A single tap starts recording. Wait for **Recording over BT** or **Recording over G2**, speak, then tap once to send. Double-tap while recording to discard the turn. Outside recording, double-tap opens the menu with Exit selected. Hold and release have no relay action. Swiping, the Compact A layout and reading position work as in 0.6.8.
+
+### Install and pair on Android
+
+1. Exit My Relay and stop any running relay companion with its Exit button. Install `g2-relay-trial-0.6.6.apk` from the **g2-relay-trial** Actions artifact. If Android rejects the signing key, uninstall only the previous Trial, then install again. Uninstalling clears its local login and pairing.
+2. Open G2 Relay Trial, sign in if needed, and tap the ChatGPT page once. Wait for the page to connect.
+3. Open the My Relay 0.6.9 EHPK on the phone with FaceClaw. Allow the glasses microphone and local network access if prompted. For a local package, [FaceClaw supports direct EHPK installation](https://github.com/jimrandomh/faceclaw#evenhub-app-notes). Close My Relay again if it launched during installation.
+4. Connect one headset with a voice input. If the companion still says **BT on** from the Even app, tap it to forget that pairing. Choose **BT off** then **Enable** and grant microphone access. Within 90 seconds open only My Relay in FaceClaw. The companion should show **BT on**. The HUD indicates which microphone the current turn uses.
+5. To switch back to the Even app, exit My Relay, turn BT off, then enable and pair again in the other host. To use just the glasses, leave BT off.
+
+The companion checks for a headset at plugin launch. Fully exit and reopen My Relay after changing devices. The stock app uses a variable loopback port. [FaceClaw's Android WebView](https://github.com/jimrandomh/faceclaw/blob/0.9.1/app/apps/evenhub/webview.ts) uses an HTTPS origin for each package. Pairing stores that origin and the verified plugin public key on the phone. The existing signature check, manual pairing window and Bluetooth route checks still apply. The standalone BT Test diagnostic retains its loopback-only requirement.
+
+### Device checks
+
+- With earbuds connected, tap once and wait for **Recording over BT**. Pause for several seconds, then tap again. Confirm one prompt arrives in ChatGPT. Double-tap during the next recording and verify that the prompt is discarded and the menu stays closed.
+- Fully exit, disconnect the headset, reopen and repeat with **Recording over G2**. Check a follow-up and scroll through a long reply as it finishes. Double-tap while idle and tap Exit.
+- A recording under 0.8 seconds or one left open for 60 seconds is cancelled. Silence never submits a message. A host notification that the plugin left the foreground cancels an unsent recording. A reply already submitted continues normally.
+
 ## Plugin 0.6.8 with Android 0.6.5
 
 Plugin 0.6.8 keeps your place when a reply finishes and the phone refreshes the same conversation. If you already have Android 0.6.5, update only the glasses plugin. Your display preference, Bluetooth setup and hold-to-talk controls stay the same.
@@ -158,7 +178,7 @@ Download the ZIP artifacts from the successful workflow run and extract the APK 
 
 ## Install the Even Hub package
 
-Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote version 0.6.8 to beta. Your tester membership is unchanged. If the same build is already uploaded, check it in Even Hub before promoting it. A different build needs a new version.
+Use the package ID of your existing private beta. With the Even CLI authenticated locally, upload the downloaded EHPK and promote its matching version to beta. Your tester membership is unchanged. If the same build is already uploaded, check it in Even Hub before promoting it. A different build needs a new version.
 
 ## Local build
 

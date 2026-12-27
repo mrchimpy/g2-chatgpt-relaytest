@@ -48,7 +48,7 @@ class Broker internal constructor(
     private val other = mapOf("glasses" to "page", "page" to "glasses", "ctl" to "page")
     private val live = if (Build.VERSION.SDK_INT >= 31 && access != null && checkOnlyStatus == null)
         BluetoothChat(audio, access) else null
-    private data class Pending(val launch: String, val headset: Headset?, val nonce: String)
+    private data class Pending(val scope: String, val launch: String, val headset: Headset?, val nonce: String)
     private val pending = ConcurrentHashMap<WebSocket, Pending>()
 
     fun disableBluetooth() {
@@ -60,7 +60,8 @@ class Broker internal constructor(
     @Synchronized private fun finishProof(conn: WebSocket, request: Pending, response: JSONObject?) {
         if (!pending.remove(conn, request) || !conn.isOpen) return
         val authorized = response != null && response.optString("t") == "bt-proof" &&
-            access?.authorize(request.launch, request.nonce, response.optString("key"), response.optString("proof")) == true
+            access?.authorize(request.scope, request.launch, request.nonce,
+                response.optString("key"), response.optString("proof")) == true
         val useBt = authorized && request.headset != null
         if (useBt) live?.select(conn, requireNotNull(request.headset), request.launch)
         Log.i(MIC_TAG, "plugin paired=$authorized chat=${if (useBt) "BT" else "G2"}")
@@ -93,8 +94,10 @@ class Broker internal constructor(
         val uri = Uri.parse(handshake.resourceDescriptor)
         val launch = uri.getQueryParameter("launch")?.takeIf { it.matches(Regex("[a-f0-9]{32}")) }
         if (role == "glasses" && Build.VERSION.SDK_INT >= 31) {
-            val local = origin.matches(Regex("https?://(127[.]0[.]0[.]1|localhost)(:[0-9]+)?"))
-            val decision = PhoneCheck.sessions.open(launch, uri.getQueryParameter("resume") == "1", local)
+            val scope = BtOrigin.scope(origin)
+            // The separate one-shot diagnostic stays restricted to loopback.
+            val decision = PhoneCheck.sessions.open(launch, uri.getQueryParameter("resume") == "1",
+                local = scope == BtOrigin.STOCK)
             when (decision.mode) {
                 MicSessions.Mode.CHECK -> {
                     val check = requireNotNull(decision.request)
@@ -115,9 +118,9 @@ class Broker internal constructor(
                     val start = SystemClock.elapsedRealtime()
                     val candidate = runCatching { Headset.discover(audio) }.getOrNull()
                     checkOnlyStatus?.invoke(true, candidate != null)
-                    if (local && launch != null && uri.getQueryParameter("bt") == "1" && live != null &&
-                        access?.enabled == true && (candidate != null || access.pairing)) {
-                        val request = Pending(launch, candidate, BtProof.challenge())
+                    if (scope != null && launch != null && uri.getQueryParameter("bt") == "1" && live != null &&
+                        access?.canChallenge(scope) == true && (candidate != null || access.pairing)) {
+                        val request = Pending(scope, launch, candidate, BtProof.challenge())
                         pending[conn] = request
                         conn.send(JSONObject().put("t", "bt-challenge").put("launch", launch)
                             .put("nonce", request.nonce).toString())

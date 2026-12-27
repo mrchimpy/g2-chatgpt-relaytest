@@ -4,6 +4,40 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BluetoothInputTest {
+    @Test fun stockPairingsSurvivePortChangesAndOnlyStockMayUseALegacyPin() {
+        val local = BtOrigin.scope("http://127.0.0.1:23610")!!
+        assertEquals(BtOrigin.STOCK, local)
+        assertEquals(local, BtOrigin.scope("https://localhost:8443"))
+        assertTrue(BtOrigin.matchesPin(local, null))
+        val host = BtOrigin.scope("https://org.example.myrelay.evenhub.invalid")!!
+        assertFalse(BtOrigin.matchesPin(host, null))
+        assertFalse(BtOrigin.matchesPin(host, local))
+        assertFalse(BtOrigin.matchesPin(local, host))
+    }
+
+    @Test fun faceClawBindsTheExactAppOriginAndKeepsDiagnosticsLocal() {
+        val host = "https://org.example-2.myrelay.evenhub.invalid"
+        val other = BtOrigin.scope("https://org.example-2.different.evenhub.invalid")!!
+        assertEquals(host, BtOrigin.scope(host))
+        assertTrue(BtOrigin.matchesPin(host, host))
+        assertFalse(BtOrigin.matchesPin(other, host))
+        val sessions = MicSessions<String>()
+        assertTrue(sessions.arm("check"))
+        assertEquals(MicSessions.Mode.REJECT, sessions.open("a", false, BtOrigin.scope(host) == BtOrigin.STOCK).mode)
+        assertEquals(MicSessions.Mode.CHECK, sessions.open("b", false, true).mode)
+    }
+
+    @Test fun onlyInstalledFaceClawHttpsOriginsOrLoopbackCanRequestBluetooth() {
+        val host = "org.sample.app.evenhub.invalid"
+        for (origin in listOf("", "null", "file:///", "http://$host", "https://evenhub.invalid",
+                "https://plugin.evenhub.invalid", "https://org..app.evenhub.invalid",
+                "https://$host.example.com", "https://$host:8443", "https://$host/",
+                "https://someone@$host", "https://$host@localhost", "https://$host?test",
+                "https://127.0.0.1.example.org", "http://localhost.invalid", "https://example.org")) {
+            assertNull(origin, BtOrigin.scope(origin))
+        }
+    }
+
     // Disposable WebCrypto P-256 test vector. No private key in the repository.
     private val key = "3059301306072a8648ce3d020106082a8648ce3d0301070342000477d992930ada390b9f3a8ebb95b5d24a82754e1be8a36e457a9f8c41131952c6ca67509dd972c1bc894e7bb591121e20a99188fa758f2ba14082f198f914ba50"
     private val signature = "82fcfbecc3870034fa3a670d0ceb3db2db100def00677b7a45065477fba2d8dc7bfe1699394d5d2d033d3f5e0fa697403e8c12dd2aa9f2599ac5104207b7539a"

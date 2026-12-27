@@ -4,7 +4,7 @@
 
 *Talk to ChatGPT from Even Realities G2 glasses: speak into the glasses, read the reply on the lenses. It drives the chatgpt.com web page you are logged into on your own Android phone (ChatGPT's own dictation, your own account), so no API key is needed. Personal project, Android only; the docs are in Chinese.*
 
-**English fork · Plugin 0.6.8 and Android 0.6.5** — Hold to talk, release to send and double-tap to cancel. The plugin update addresses a jump back to page one when a reply finishes. The companion update addresses interrupted replies and missing follow-up dictation controls. Both fixes await device verification. See the [setup and test instructions](docs/ENGLISH_BUILD.md).
+**FaceClaw trial · Plugin 0.6.9 and Android 0.6.6** — Tap to record, tap again to send or double-tap to cancel. When idle, double-tap for the relay menu. The companion can pair with My Relay running in FaceClaw for Bluetooth earbud input. See the [trial setup and device checks](docs/ENGLISH_BUILD.md).
 
 > **这是一个自用项目。** 眼镜插件没有在 Even Hub 上架，作者只把它作为私有测试版装在自己的账号上。代码按原样公开，不提供支持。
 >

@@ -14,8 +14,8 @@ android {
         manifestPlaceholders["relayLabel"] = "G2 Relay"
         minSdk = 26
         targetSdk = 36
-        versionCode = 26
-        versionName = "0.6.5"
+        versionCode = 27
+        versionName = "0.6.6"
         // The test phone (Galaxy Z Fold5) is arm64; GeckoView ships every ABI.
         ndk { abiFilters += "arm64-v8a" }
     }

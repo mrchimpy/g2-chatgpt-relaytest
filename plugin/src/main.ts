@@ -2,8 +2,7 @@
 // the G2 Relay Android app on the same phone, read the whole conversation.
 //
 //   open          prepare a fresh conversation with both inputs idle
-//   hold          talk while pressed, release to submit
-//   single tap    select a menu item only
+//   single tap    start dictation, tap again to send, or select a menu item
 //   swipe up/down scroll the conversation by a screen
 //   double tap    menu (while talking: cancel)
 //   menu Exit    close the HUD immediately; first item is selected by default
@@ -13,8 +12,8 @@
 // its own), so a turn never lands in a conversation the glasses don't show.
 // Refresh in the menu asks the page to drop a stuck turn and resend the
 // conversation; if it doesn't answer, the app reloads chatgpt.com.
-// A lost release cancels the turn at 60 seconds.
-// Leave tap-then-hold to the firmware's native contextual menu.
+// An unsent recording is discarded at 60 seconds.
+// Leave long presses and releases to the host.
 //
 // The screen has a dim status line and the conversation. Standard also has
 // a hint footer. Only the visible screen of the conversation is ever
@@ -50,6 +49,7 @@ const launchId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.t
 let hasConnected = false
 const MAX_TALK_MS = 60_000
 const MIN_TALK_MS = 800
+const TALK_HINT = 'Tap: send · 2 taps: cancel'
 const CACHE_KEY = 'chatrelay.history'
 const CACHE_TURNS = 20
 
@@ -163,13 +163,13 @@ const st = {
 
 let closingHud = false
 // Synchronizing the browser and selecting an input do not authorize a turn.
-// Only a new hold after live history is ready can start one.
+// Only a new tap after live history is ready can start one.
 type ChatSetup = 'initial' | 'opening' | 'ready' | 'failed'
 let chatSetup: ChatSetup = 'initial'
 let liveHistoryReceived = false
 const NEW_CHAT_TIMEOUT_MS = 20_000
 let newChatTimer: ReturnType<typeof setTimeout> | null = null
-let holding = false
+let capturing = false
 let pendingStopIntent: { sendIt: boolean } | null = null
 let inputReady = false
 
@@ -237,7 +237,10 @@ function transcript() {
   all.forEach((t, i) => {
     if (i > 0) lines.push('')
     latest = lines.length
-    if (!t.user && t === st.live && st.phase !== 'replying' && st.phase !== 'done') lines.push('› …')
+    if (!t.user && t === st.live && st.phase !== 'replying' && st.phase !== 'done') {
+      // Compact has no footer. Use the pending question's existing row.
+      lines.push(!PROFILES[profile].footer && capturing ? TALK_HINT : '› …')
+    }
     lines.push(...turnLines(t))
   })
   if (st.phase === 'error' && st.detail) lines.push('', ...wrap(`× ${st.detail}`))
@@ -336,7 +339,7 @@ function statusLine(at: number, total: number): string {
         return `■ #${turn} done · ${last?.reply.length ?? 0} ch · ${secs(st.doneAt - st.stoppedAt)}s${tag}${pos}`
       }
       const title = st.title && st.title !== 'ChatGPT' ? `${clip(st.title, 20)} · ` : ''
-      if (!layout.footer && !turn && chatSetup === 'ready') return '● New chat · Hold: talk · 2 taps: menu'
+      if (!layout.footer && !turn && chatSetup === 'ready') return '● New chat · Tap: talk · 2 taps: menu'
       return `● ${turn ? `${title}Turn ${turn}` : 'New chat'}${tag}${pos}`
     }
     case 'starting':
@@ -350,7 +353,7 @@ function statusLine(at: number, total: number): string {
     case 'replying':
       return `▶ Replying ${secs(now - st.stoppedAt)}s · ${st.live?.reply.length ?? 0} ch${pos}`
     case 'error':
-      return `× Error · Hold to retry${pos}`
+      return `× Error · Tap to retry${pos}`
   }
 }
 
@@ -380,12 +383,12 @@ function hintLine(): string {
   switch (st.phase) {
     case 'starting':
     case 'listening':
-      return 'Release: send · 2 taps: cancel'
+      return TALK_HINT
     case 'waiting':
     case 'replying':
       return 'Swipe: scroll · 2 taps: menu'
     default:
-      return 'Hold: talk · Swipe: scroll · 2 taps: menu'
+      return 'Tap: talk · Swipe: scroll · 2 taps: menu'
   }
 }
 
@@ -680,16 +683,16 @@ async function provePlugin(socket: WebSocket, nonce: string) {
 function liveAudio(msg: any) {
   if (!useBt || msg.turn !== btTurn || !st.live) return
   if (msg.t === 'bt-abort') {
-    if (st.phase !== 'waiting' && !holding) return
-    clearHold()
+    if (st.phase !== 'waiting' && !capturing) return
+    clearCapture()
     pendingStopIntent = null
     st.live = null
     st.phase = 'idle'
     return flash('BT mic lost · Cancelled', 5000)
   }
-  if (!holding || !Array.isArray(msg.levels)) return
+  if (!capturing || !Array.isArray(msg.levels)) return
   // The existing companion still includes window levels. Only the first
-  // verified packet and the frame count matter for push-to-talk.
+  // verified packet and the frame count matter for tap-to-talk.
   if (!inputReady) {
     inputReady = true
     st.talkStartedAt = performance.now()
@@ -801,7 +804,9 @@ const ERRORS: [RegExp, string][] = [
   [/^reply timed out/, 'Reply timed out. Open Menu > Refresh.'],
   [/^composer not empty/, 'Old draft could not be cleared; not sent. Clear it on your phone.'],
 ]
-const errorText = (e: string) => ERRORS.find(([re]) => re.test(e))?.[1] ?? e
+// Older companions include hold-to-talk guidance in some error messages.
+const errorText = (e: string) => ERRORS.find(([re]) => re.test(e))?.[1] ??
+  e.replace('Hold to retry.', 'Tap to retry.').replace('hold to retry.', 'tap to retry.')
 
 const busy = () => st.phase === 'starting' || st.phase === 'listening' || st.phase === 'waiting' || st.phase === 'replying'
 
@@ -851,7 +856,7 @@ function onMessage(msg: any) {
     case 'status':
       if (msg.s === 'error') {
         if (chatSetup === 'opening') settleChat(false)
-        interruptHold()
+        interruptCapture()
         st.notice = ''
         st.phase = 'error'
         st.detail = errorText(String(msg.error ?? 'Unknown error'))
@@ -892,7 +897,7 @@ function onMessage(msg: any) {
 }
 
 function pageLost() {
-  interruptHold()
+  interruptCapture()
   st.live = null
   st.phase = 'error'
   st.detail = 'ChatGPT page disconnected. Message or reply may not have been delivered.'
@@ -913,31 +918,31 @@ function newChat() {
   void saveCache()
 }
 
-// --- push-to-talk ----------------------------------------------------------
+// --- tap-to-talk ----------------------------------------------------------
 let talkTimer: ReturnType<typeof setInterval> | null = null
-let holdLimit: ReturnType<typeof setTimeout> | null = null
-let heldAt = 0
+let captureLimit: ReturnType<typeof setTimeout> | null = null
+let captureStartedAt = 0
 
-function clearHold() {
-  holding = false
+function clearCapture() {
+  capturing = false
   if (talkTimer !== null) clearInterval(talkTimer)
-  if (holdLimit !== null) clearTimeout(holdLimit)
-  talkTimer = holdLimit = null
+  if (captureLimit !== null) clearTimeout(captureLimit)
+  talkTimer = captureLimit = null
 }
 
-function interruptHold() {
-  const wasHolding = holding
-  clearHold()
+function interruptCapture() {
+  const wasCapturing = capturing
+  clearCapture()
   pendingStopIntent = null
-  if (wasHolding && !useBt) void bridge.audioControl(false)
+  if (wasCapturing && !useBt) void bridge.audioControl(false)
 }
 
 async function startTalk() {
-  if (!startupReady || btTest || closingHud || st.list || busy() || holding) return
+  if (!startupReady || btTest || closingHud || st.list || busy() || capturing) return
   if (st.ws !== 'open' || ws?.readyState !== WebSocket.OPEN || !st.page) return render()
   if (chatSetup !== 'ready' || !liveHistoryReceived || st.chat === undefined) return render()
 
-  holding = true
+  capturing = true
   inputReady = false
   st.phase = 'starting'
   st.live = { user: '', reply: '', done: false }
@@ -945,21 +950,21 @@ async function startTalk() {
   st.firstReplyAt = 0
   st.doneAt = 0
   st.detail = st.notice = ''
-  heldAt = st.talkStartedAt = performance.now()
+  captureStartedAt = st.talkStartedAt = performance.now()
   showLatestTurn()
   render()
   const turn = st.live
   const start = useBt ? { t: 'bt-start', turn: ++btTurn } : { t: 'start' }
   send({ ...start, chat: st.chat })
 
-  // Bound the whole hold, even while a microphone request is pending.
-  holdLimit = setTimeout(() => {
-    if (holding && st.live === turn) void stopTalk(false)
+  // Bound the whole recording, including microphone startup.
+  captureLimit = setTimeout(() => {
+    if (capturing && st.live === turn) void stopTalk(false)
   }, MAX_TALK_MS)
   talkTimer = setInterval(() => {
-    if (!holding || st.live !== turn) return
+    if (!capturing || st.live !== turn) return
     if (useBt) {
-      if ((!inputReady || st.phase === 'starting') && performance.now() - heldAt >= 15_000) {
+      if ((!inputReady || st.phase === 'starting') && performance.now() - captureStartedAt >= 15_000) {
         void stopTalk(false)
         return flash('BT mic unavailable · Cancelled', 4000)
       }
@@ -971,13 +976,13 @@ async function startTalk() {
 
   const ok = await bridge.audioControl(true, AudioInputSource.Glasses).catch(() => false)
   // An older async mic request cannot stop a newer turn or rearm a cancelled one.
-  if (st.live !== turn && holding) return
-  if (!holding || st.live !== turn) {
+  if (st.live !== turn && capturing) return
+  if (!capturing || st.live !== turn) {
     if (ok) void bridge.audioControl(false)
     return
   }
   if (!ok) {
-    clearHold()
+    clearCapture()
     st.phase = 'error'
     st.detail = 'Glasses microphone did not start.'
     st.live = null
@@ -988,20 +993,20 @@ async function startTalk() {
   render()
 }
 
-async function stopTalk(released: boolean) {
-  if (!holding) {
-    // Double-tap can still cancel a release during asynchronous SDK shutdown.
-    if (!released && pendingStopIntent) pendingStopIntent.sendIt = false
+async function stopTalk(submit: boolean) {
+  if (!capturing) {
+    // A double tap can still cancel a pending send during SDK shutdown.
+    if (!submit && pendingStopIntent) pendingStopIntent.sendIt = false
     return
   }
   const live = st.live
   const end = performance.now()
-  // A late release can reach us before a throttled timer. Check both paths.
-  const expired = end - heldAt >= MAX_TALK_MS
+  // A send tap can reach us before a throttled timeout. Check both paths.
+  const expired = end - captureStartedAt >= MAX_TALK_MS
   const tooShort = !inputReady || (useBt && st.phase !== 'listening') || end - st.talkStartedAt < MIN_TALK_MS
-  const intent = { sendIt: released && !expired && !tooShort }
+  const intent = { sendIt: submit && !expired && !tooShort }
   pendingStopIntent = intent
-  clearHold()
+  clearCapture()
   if (!useBt) {
     try { await bridge.audioControl(false) } catch { intent.sendIt = false }
   }
@@ -1020,7 +1025,7 @@ async function stopTalk(released: boolean) {
     st.live = null
     st.phase = 'idle'
     if (expired) flash('Recording timed out · Cancelled', 4000)
-    else if (released && tooShort) flash('Too short · Cancelled', 2500)
+    else if (submit && tooShort) flash('Too short · Cancelled', 2500)
   }
   render()
 }
@@ -1069,7 +1074,7 @@ bridge.onEvenHubEvent(event => {
   }
   if (event.audioEvent) {
     if (useBt) return
-    if (holding && ws?.readyState === WebSocket.OPEN) {
+    if (capturing && ws?.readyState === WebSocket.OPEN) {
       st.frames++
       ws.send(new Uint8Array(event.audioEvent.audioPcm))
     }
@@ -1088,14 +1093,18 @@ bridge.onEvenHubEvent(event => {
     case OsEventTypeList.DOUBLE_CLICK_EVENT:
       return void (talking ? stopTalk(false) : openList(MENU))
     case OsEventTypeList.CLICK_EVENT:
-      // Menu selections are handled above. A tap never starts or submits a turn.
+      // The host already distinguishes single and double taps. While the SDK
+      // closes the mic the phase still says talking, but capture has ended.
+      if (talking) {
+        if (capturing) void stopTalk(true)
+      } else if (st.phase === 'waiting' || st.phase === 'replying') {
+        flash('Wait for reply · Stuck? Menu > Refresh', 4000)
+      } else void startTalk()
       return
-    case OsEventTypeList.LONG_PRESS_EVENT:
-      if (st.phase === 'waiting' || st.phase === 'replying') flash('Wait for reply · Stuck? Menu > Refresh', 4000)
-      else if (!talking) void startTalk()
-      return
-    case OsEventTypeList.LONG_PRESS_RELEASE_EVENT:
-      if (talking && holding) void stopTalk(true)
+    case OsEventTypeList.FOREGROUND_EXIT_EVENT:
+    case OsEventTypeList.SYSTEM_EXIT_EVENT:
+    case OsEventTypeList.ABNORMAL_EXIT_EVENT:
+      if (talking) void stopTalk(false)
       return
     case OsEventTypeList.SCROLL_BOTTOM_EVENT:
       return scroll(1)

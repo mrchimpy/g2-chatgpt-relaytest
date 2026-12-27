@@ -35,6 +35,24 @@ internal object BtProof {
     }.getOrDefault(false)
 }
 
+// Stock changes its loopback port between launches. FaceClaw serves an
+// installed EHPK from a stable HTTPS origin derived from its package ID.
+// An origin only selects a pairing scope. Every launch still needs proof.
+internal object BtOrigin {
+    const val STOCK = "loopback"
+    private val stock = Regex("""https?://(127[.]0[.]0[.]1|localhost)(:[0-9]+)?""")
+    private val faceClaw = Regex("""https://(?:[a-z][a-z0-9-]{0,62}[.]){2,}evenhub[.]invalid""")
+
+    fun scope(origin: String): String? = when {
+        stock.matches(origin) -> STOCK
+        origin.length <= "https://".length + 253 && faceClaw.matches(origin) -> origin
+        else -> null
+    }
+
+    // A saved key without a scope predates FaceClaw support.
+    fun matchesPin(scope: String, storedScope: String?) = scope == (storedScope ?: STOCK)
+}
+
 internal class BtAccess(private val prefs: SharedPreferences) {
     @Volatile var enabled = false
         private set
@@ -49,13 +67,16 @@ internal class BtAccess(private val prefs: SharedPreferences) {
         Relay.update { it.copy(bluetooth = if (paired) "on" else "pairing") }
     }
 
-    @Synchronized fun authorize(launch: String, challenge: String, key: String, proof: String): Boolean {
-        if (!enabled || !BtProof.valid(launch, challenge, key, proof)) return false
+    @Synchronized fun canChallenge(scope: String): Boolean = enabled &&
+        (if (paired) BtOrigin.matchesPin(scope, prefs.getString("pluginScope", null)) else pairing)
+
+    @Synchronized fun authorize(scope: String, launch: String, challenge: String, key: String, proof: String): Boolean {
+        if (!canChallenge(scope) || !BtProof.valid(launch, challenge, key, proof)) return false
         val pinned = prefs.getString("pluginKey", null)
         if (pinned != null) return pinned == key
         if (!pairing) return false
         pairUntil = 0
-        prefs.edit().putString("pluginKey", key).apply()
+        prefs.edit().putString("pluginKey", key).putString("pluginScope", scope).apply()
         Relay.update { it.copy(bluetooth = "on") }
         return true
     }
@@ -63,7 +84,7 @@ internal class BtAccess(private val prefs: SharedPreferences) {
     @Synchronized fun disable(forget: Boolean) {
         enabled = false
         pairUntil = 0
-        if (forget) prefs.edit().remove("pluginKey").apply()
+        if (forget) prefs.edit().remove("pluginKey").remove("pluginScope").apply()
         Relay.update { it.copy(bluetooth = "off", recordingBt = false) }
     }
 }

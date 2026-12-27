@@ -23,7 +23,6 @@ test('The first list item is the fallback when SDK omits selected index', () => 
   assert.match(source, /closeList\(event\.listEvent\.currentSelectItemIndex \?\? 0\)/)
 })
 
-test('The experimental recognizer is gone; ordinary holds still start talking', () => {
-  assert.doesNotMatch(source, /TapHoldExit|tapHoldExit/)
-  assert.match(source, /case OsEventTypeList\.LONG_PRESS_EVENT:[\s\S]*?else if \(!talking\) void startTalk\(\)/)
+test('The relay leaves long presses and releases to the host', () => {
+  assert.doesNotMatch(source, /TapHoldExit|tapHoldExit|OsEventTypeList\.LONG_PRESS(_RELEASE)?_EVENT/)
 })
