@@ -20,6 +20,9 @@ test('FaceClaw origin signs the launch and routes distinct R1 taps through the b
   const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH })
   t.after(() => browser.close())
   const page = await browser.newPage()
+  // Android WebView grants local/loopback network access to its embedded page.
+  // Headless desktop Chrome otherwise denies the unanswered permission prompt.
+  await page.context().grantPermissions(['local-network-access'], { origin })
   page.setDefaultTimeout(7000)
   const errors = []
   page.on('pageerror', e => errors.push(e.message))
