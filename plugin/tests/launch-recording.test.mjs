@@ -34,7 +34,7 @@ const standardStorage = () => new Map([[DISPLAY_KEY, 'standard']])
 
 async function fixture(t, {
   cache = null, startupResult = 0, microphoneResult = true, storage = new Map(),
-  rejectCompact = false, readOnlyDisplay = false, localStorage, faceClaw = false,
+  rejectExtended = false, rejectCompact = false, readOnlyDisplay = false, localStorage, faceClaw = false,
 } = {}) {
   let now = 1000
   let nextTimer = 1
@@ -175,6 +175,8 @@ async function fixture(t, {
     TextContainerProperty: Container,
     ListContainerProperty: Container,
     ListItemContainerProperty: Container,
+    MenuContainerProperty: Container,
+    MenuItemProperty: Container,
     CreateStartUpPageContainer: Container,
     RebuildPageContainer: Container,
     TextContainerUpgrade: Container,
@@ -196,6 +198,23 @@ async function fixture(t, {
     sdk,
     getFaceclawExtensions: faceClaw ? () => ({
       addWindowLifecycleListener(cb) { lifecycle = cb },
+      returnToAppSwitcher() {
+        events.push('switcher')
+        lifecycle?.({ type: 'blurred' })
+      },
+      async createLayout(page) {
+        if (rejectExtended) throw new Error('tall layout unavailable')
+        currentPage = page
+        events.push('created-tall')
+        return true
+      },
+      async replaceLayout(page) {
+        if (rejectExtended) return false
+        currentPage = page
+        display.clear()
+        events.push('replaced-tall')
+        return true
+      },
     }) : undefined,
     layout,
     localStorage,
@@ -237,6 +256,12 @@ async function fixture(t, {
     },
     async focus(type) { lifecycle?.({ type }); await flush() },
     page: () => currentPage,
+    async action(name) {
+      const entry = currentPage.menuObject.menuItems.find(i => i.itemName === name)
+      assert.ok(entry, 'native relay action: ' + name)
+      eventHandler({ menuItemClickEvent: { itemID: entry.itemID } })
+      await flush()
+    },
     items: () => currentPage.listObject[0].itemContainer.itemName,
     deferUpdate() { releaseUpdate = null },
     async releaseUpdate() { releaseUpdate(true); releaseUpdate = undefined; await flush() },
@@ -524,7 +549,7 @@ test('failed HUD creation ignores a tap to start', async t => {
   assertIdle(f)
 })
 
-test('the first double tap opens the menu during initial sync and Exit remains the default', async t => {
+test('on a stock host the first double tap opens the menu during initial sync and Exit remains the default', async t => {
   const f = await fixture(t)
   await f.open()
   await f.receive({ t: 'peer', page: true })
@@ -2012,4 +2037,165 @@ test('recovering a streamed reply keeps its page and does not mistake old histor
   assert.doesNotMatch(f.display.get('status'), /Replying/)
   await f.gesture(GESTURE.tap)
   assert.equal(f.sent('start').at(-1).chat, HISTORY.chat)
+})
+
+for (const source of ['ring', 'left-touchpad', 'right-touchpad']) {
+  test('FaceClaw ' + source + ' sends idle double tap to switcher without losing the current page', async t => {
+    const f = await fixture(t, { faceClaw: true })
+    await f.ready({ history: FRESH_HISTORY })
+    await showRows(f, 21)
+    await swipe(f, GESTURE.down)
+    const body = f.display.get('body')
+    await f.system({ faceclawInputSource: source, eventType: GESTURE.double })
+    assert.equal(f.events.filter(e => e === 'switcher').length, 1)
+    assert.equal(f.menuOpen(), false)
+    assert.deepEqual(f.shutdowns, [])
+    await f.gesture(GESTURE.tap) // stale input while blurred
+    await refocus(f)
+    await f.advance(240)
+    assert.equal(f.display.get('body'), body)
+    assert.equal(f.sent('new-chat').length, 0)
+    assert.equal(f.sockets.length, 1)
+    assertIdle(f)
+  })
+}
+
+test('FaceClaw tap then hold delegates to the window menu and only a selection acts', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await f.advance(240)
+  assert.match(f.display.get('status'), /Tap then hold: menu/)
+  const items = f.page().menuObject.menuItems
+  assert.deepEqual(Array.from(items, i => i.itemName), [
+    'Exit', 'New chat', 'Chat history', 'Refresh', 'Jump to latest turn', 'Go to beginning', 'Display', 'Back',
+  ])
+  assert.equal(new Set(items.map(i => i.itemID)).size, items.length)
+  assert.ok(items.every(i => i.itemID > 0 && Buffer.byteLength(i.itemName) <= 32))
+  await f.gesture(GESTURE.hold)
+  await f.gesture(GESTURE.release)
+  await f.advance(500)
+  assertIdle(f)
+  assert.equal(f.menuOpen(), false, 'no second menu underneath the FaceClaw overlay')
+  assert.deepEqual(f.shutdowns, [])
+  await f.action('Back')
+  await f.action('Refresh')
+  assert.equal(f.sent('refresh').length, 1)
+  await f.action('Exit')
+  assert.deepEqual(f.shutdowns, [0])
+  assert.ok(!f.events.includes('switcher'))
+})
+
+for (const bluetooth of [false, true]) {
+  test('FaceClaw preserves ' + (bluetooth ? 'BT' : 'G2') + ' double-tap cancel during setup and capture', async t => {
+    const f = await fixture(t, { faceClaw: true })
+    if (bluetooth) await authenticateSocket(f, FRESH_HISTORY, true)
+    else await f.ready({ history: FRESH_HISTORY })
+    const key = bluetooth ? 'bt-' : ''
+    await f.gesture(GESTURE.tap)
+    await f.gesture(GESTURE.double)
+    await beginRecording(f, bluetooth, 2)
+    await f.advance(1100)
+    await f.action('Exit') // a stale host command must not interrupt the recording
+    await f.gesture(GESTURE.double)
+    assert.equal(f.sent(key + 'start').length, 2)
+    assert.equal(f.sent(key + 'cancel').length, 2)
+    assert.equal(f.sent(key + 'stop').length, 0)
+    assert.deepEqual(f.shutdowns, [])
+    assert.equal(f.menuOpen(), false)
+    assert.ok(!f.events.includes('switcher'))
+  })
+}
+
+test('FaceClaw double tap lets a submitted reply finish offscreen', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await streamAnswer(f, 'Part one')
+  await f.gesture(GESTURE.double)
+  assert.ok(f.events.includes('switcher'))
+  await f.receive({ t: 'reply', text: 'Part one and part two', done: true, chat: HISTORY.chat })
+  await refocus(f)
+  await f.advance(300)
+  assert.match(f.display.get('body'), /Part one and part two/)
+  assert.equal(f.sent('stop').length, 1)
+  assert.equal(f.sent('cancel').length, 0)
+  assert.equal(f.sent('new-chat').length, 0)
+})
+
+test('Compact A Extended uses the tall canvas, preserves the reading anchor and remembers the choice', async t => {
+  const storage = new Map()
+  const f = await fixture(t, { storage, faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await showRows(f, 45)
+  const original = JSON.stringify(f.page().textObject)
+  assert.equal(f.display.get('body'), rowNumbers(1, 9))
+  await swipe(f, GESTURE.down)
+  await f.action('Display')
+  assert.deepEqual(Array.from(f.items()), ['Standard (8 lines)', '● Compact A (9 lines)', 'Compact A Extended (15 lines)', 'Back'])
+  await f.select(2)
+  await f.advance(260)
+  const [header, body] = JSON.parse(original)
+  assert.deepEqual(JSON.parse(JSON.stringify(f.page().textObject)), [header, { ...body, height: 424 }])
+  assert.equal(f.display.get('body'), rowNumbers(10, 24))
+  assert.equal(storage.get(DISPLAY_KEY), 'extended')
+  await swipe(f, GESTURE.down)
+  assert.equal(f.display.get('body'), rowNumbers(25, 39))
+  await swipe(f, GESTURE.up)
+  assert.equal(f.display.get('body'), rowNumbers(10, 24))
+  await f.action('Go to beginning')
+  await f.advance(240)
+  assert.equal(f.display.get('body'), rowNumbers(1, 15))
+  await f.action('Jump to latest turn')
+  await f.advance(240)
+  assert.equal(f.display.get('body'), rowNumbers(1, 15))
+  const next = await fixture(t, { storage, faceClaw: true })
+  assert.ok(next.events.includes('created-tall'))
+  await next.ready({ history: FRESH_HISTORY })
+  await next.action('Display')
+  assert.match(next.items()[2], /^● Compact A Extended/)
+  await next.select(1)
+  assert.equal(JSON.stringify(next.page().textObject), original)
+  assert.equal(storage.get(DISPLAY_KEY), 'compact')
+  await next.gesture(GESTURE.double)
+  assert.ok(next.events.includes('switcher'))
+})
+
+test('FaceClaw submenus keep double tap as Back, then return switcher control to the chat', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await f.action('Display')
+  await f.gesture(GESTURE.double)
+  assert.equal(f.items()[0], 'Exit')
+  await f.gesture(GESTURE.double)
+  assert.equal(f.menuOpen(), false)
+  assert.ok(!f.events.includes('switcher'))
+  await f.action('Chat history')
+  assert.equal(f.sent('list-chats').length, 1)
+  await f.receive({ t: 'chats', chats: [{ id: 'a', title: 'Existing chat', current: false }] })
+  assert.ok(f.menuOpen())
+  await f.gesture(GESTURE.double)
+  assert.ok(!f.events.includes('switcher'))
+  await f.action('New chat')
+  assert.equal(f.sent('new-chat').length, 1)
+  await f.gesture(GESTURE.double)
+  assert.ok(f.events.includes('switcher'))
+})
+
+test('An unavailable tall canvas falls back to Compact A and does not persist a failed selection', async t => {
+  const storage = new Map()
+  const f = await fixture(t, { storage, faceClaw: true, rejectExtended: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await f.action('Display')
+  await f.select(2)
+  await f.advance(250)
+  assert.equal(f.page().textObject[1].height, 260)
+  assert.equal(storage.has(DISPLAY_KEY), false)
+  storage.set(DISPLAY_KEY, 'extended')
+  const failed = await fixture(t, { storage, faceClaw: true, rejectExtended: true })
+  assert.equal(failed.page().textObject[1].height, 260)
+  const stock = await fixture(t, { storage })
+  assert.equal(stock.page().textObject[1].height, 260)
+  assert.equal(stock.page().menuObject, undefined)
+  await openDisplay(stock)
+  assert.equal(stock.items().length, 3)
+  assert.equal(storage.get(DISPLAY_KEY), 'extended')
 })

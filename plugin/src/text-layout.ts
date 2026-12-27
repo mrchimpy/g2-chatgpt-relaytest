@@ -1,4 +1,4 @@
-// Both profiles send explicit line breaks. A second wrap by the native
+// All profiles send explicit line breaks. A second wrap by the native
 // container can turn a page swipe into an internal scroll.
 import { getAdvW, getTextWidth } from '@evenrealities/pretext'
 
@@ -6,8 +6,9 @@ export const HUD_WIDTH = 576
 export const BODY_MARGIN = 4
 export const INNER_WIDTH = HUD_WIDTH - BODY_MARGIN * 2
 export const LINE_WIDTH = INNER_WIDTH - 8 // small allowance for renderer differences
-// 9 rows plus 8 newlines fit below the text-update limit, even for narrow
-// multibyte glyphs. This is a transport ceiling, not a character budget.
+// 9 rows plus newlines fit the stock update limit. FaceClaw renders
+// the taller page locally and can accept larger updates. Keep the same
+// row budget so every preset shares one wrapped transcript.
 const ROW_BYTES = 208
 const encoder = new TextEncoder()
 
@@ -107,7 +108,7 @@ export function wrap(text: string): string[] {
 // A new question starts its own page. Count backwards from that boundary
 // for older text and forwards for the reply. Keep the boundary fixed while
 // swiping so both directions use exactly the same half-open ranges.
-export function pageRanges(lines: readonly string[], rows: 8 | 9, anchor: number) {
+export function pageRanges(lines: readonly string[], rows: 8 | 9 | 15, anchor: number) {
   const pages: { start: number; end: number }[] = []
   // A cancelled live turn can disappear before the next render.
   const origin = anchor >= 0 && anchor < lines.length ? anchor : 0

@@ -4,7 +4,7 @@
 
 *Talk to ChatGPT from Even Realities G2 glasses: speak into the glasses, read the reply on the lenses. It drives the chatgpt.com web page you are logged into on your own Android phone (ChatGPT's own dictation, your own account), so no API key is needed. Personal project, Android only; the docs are in Chinese.*
 
-**FaceClaw trial · Plugin 0.6.12 and Android 0.6.7** — Tap to record, tap again to send or double-tap to cancel. When idle, double-tap for the relay menu. The paired companion checks for earbuds at each recording tap in FaceClaw. This build gives a recording started after switching apps its own timeout. See the [trial setup and device checks](docs/ENGLISH_BUILD.md).
+**FaceClaw trial · Plugin 0.6.13 and Android 0.6.7** — Tap to record, tap again to send or double-tap to cancel. In the chat, double-tap to focus the app switcher. Tap once, then press and hold on the second tap for the relay menu. Choose **Display → Compact A Extended** to fit 15 lines in Full Screen. Compact A still shows nine lines. See the [trial setup and device checks](docs/ENGLISH_BUILD.md).
 
 > **这是一个自用项目。** 眼镜插件没有在 Even Hub 上架，作者只把它作为私有测试版装在自己的账号上。代码按原样公开，不提供支持。
 >
@@ -104,11 +104,11 @@ npx evenhub promote <版本号> --to beta --package-id <你的 package_id>
 
 | 手势 | 作用 |
 |---|---|
-| 按住 | 说话，松开就发送（ChatGPT 还在回复时不行，要等它说完） |
+| 单击 | 开始录音，再单击发送。ChatGPT 回复时请等待 |
 | 说话时双击 | 取消这次说话 |
 | 上滑 / 下滑 | 翻看对话记录 |
-| 双击 | 打开菜单 |
-| 单击 | 不做任何事，免得误触开始说话 |
+| 在对话中双击 | 在 FaceClaw 中切换到应用选择器，在 Even App 中打开插件菜单 |
+| 轻点一次，第二次按住 | 在 FaceClaw 中打开插件菜单 |
 
 菜单（滑动选择，单击执行，双击返回）：
 
@@ -116,7 +116,8 @@ npx evenhub promote <版本号> --to beta --package-id <你的 package_id>
 |---|---|
 | 新对话 | 在 ChatGPT 里开一个新对话 |
 | 历史对话 | 列出 ChatGPT 侧边栏里最近的对话（一页 8 个），选一个就切换过去；`●` 标出当前对话 |
-| 退出 | 关闭插件（眼镜上会先确认） |
+| 退出 | 立即关闭插件 |
+| 显示 | 标准模式 8 行，Compact A 默认 9 行，FaceClaw 全屏可选 Compact A Extended 15 行 |
 | 刷新 | 卡住时用：结束卡住的这一轮，清空输入框，重新同步手机上打开的对话；页面 10 秒没反应就自动重新加载 chatgpt.com |
 | 跳到最新一轮 / 回到开头 | 只移动眼镜上的显示位置 |
 | 返回 | 回到对话 |

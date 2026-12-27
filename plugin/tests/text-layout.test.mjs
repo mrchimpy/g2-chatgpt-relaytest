@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { getTextWidth, measureTextWrap } from '@evenrealities/pretext'
 import { BODY_MARGIN, INNER_WIDTH, LINE_WIDTH, pageRanges, wrap } from '../src/text-layout.ts'
 
-for (const rows of [8, 9]) {
+for (const rows of [8, 9, 15]) {
   test(`${rows}-row pages cover each line once at every question boundary`, () => {
     for (let length = 1; length <= 90; length++) {
       const lines = Array.from({ length }, (_, i) => String(i + 1))
@@ -43,7 +43,7 @@ function checkWidths(text) {
   return rows
 }
 
-test('both profiles avoid the 569 px line that fitted only the old Compact A', () => {
+test('all profiles avoid the 569 px line that fitted only the old Compact A', () => {
   const wide = 'W'.repeat(30)
   const input = wide + ' computer'
   assert.equal(BODY_MARGIN, 4)

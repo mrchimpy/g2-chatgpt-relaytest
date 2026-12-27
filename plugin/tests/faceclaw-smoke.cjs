@@ -51,15 +51,30 @@ test('FaceClaw origin signs R1 turns and recovers a silent page socket via a wor
     }
     window.hud = {}
     window.micCalls = 0
+    window.switcherCalls = 0
+    const layout = async page => {
+      window.layout = JSON.parse(JSON.stringify(page))
+      return true
+    }
     window.getFaceclawExtensions = () => ({
       addWindowLifecycleListener(fn) { window.lifecycle = type => fn({ type }) },
+      returnToAppSwitcher() {
+        window.switcherCalls++
+        window.lifecycle('blurred')
+      },
+      createLayout: layout,
+      replaceLayout: layout,
     })
     window.flutter_inappwebview = {
       async callHandler(name, payload) {
         const { method, data } = JSON.parse(payload)
         if (method === 'getLocalStorage') return localStorage.getItem(data.key) || ''
         if (method === 'setLocalStorage') localStorage.setItem(data.key, data.value)
-        if (method === 'createStartUpPageContainer') return 0
+        if (method === 'createStartUpPageContainer') {
+          await layout(data)
+          return 0
+        }
+        if (method === 'rebuildPageContainer') return layout(data)
         if (method === 'textContainerUpgrade') window.hud[data.containerName] = data.content
         if (method === 'audioControl') window.micCalls++
         return true
@@ -132,8 +147,9 @@ test('FaceClaw origin signs R1 turns and recovers a silent page socket via a wor
   const prior = socket
   const closed = once(prior, 'close')
   const replacing = once(server, 'connection')
+  await gesture(3)
+  await page.waitForFunction(() => window.switcherCalls === 1)
   await page.evaluate(() => {
-    window.lifecycle('blurred')
     window.lifecycle('hidden')
     window.silent = true
     window.lifecycle('visible')
@@ -185,6 +201,32 @@ test('FaceClaw origin signs R1 turns and recovers a silent page socket via a wor
   send({ t: 'transcript', text: 'Follow up' })
   send({ t: 'reply', text: 'Second answer', chat: 'thread', done: true })
   await page.waitForFunction(() => window.hud.body?.includes('Second answer'))
+  // Exercise the actual SDK wire format for the host menu and Display list.
+  const menu = await page.evaluate(() => window.layout.menuObject.menuItems)
+  assert.equal(menu[0].itemName, 'Exit')
+  const display = menu.find(item => item.itemName === 'Display')
+  const hub = (type, jsonData) => page.evaluate(data => {
+    window._listenEvenAppMessage({ type: 'listen_even_app_data', method: 'evenHubEvent', data })
+  }, { type, jsonData })
+  await gesture(9)
+  await gesture(10)
+  await hub('menuItemClickEvent', { itemID: display.itemID })
+  await page.waitForFunction(() => window.layout.listObject?.length === 1)
+  const names = await page.evaluate(() => window.layout.listObject[0].itemContainer.itemName)
+  assert.equal(names[2], 'Compact A Extended (15 lines)')
+  await hub('listEvent', {
+    containerID: 4, containerName: 'list', currentSelectItemIndex: 2, currentSelectItemName: names[2],
+  })
+  await page.waitForFunction(() => localStorage.getItem('chatrelay.display') === 'extended')
+  assert.equal(await page.evaluate(() => window.layout.textObject[1].height), 424)
+  assert.deepEqual(await page.evaluate(() => window.layout.menuObject.menuItems), menu)
+  // Cover a locally rendered FaceClaw page larger than the stock 2 KB BLE budget.
+  const text = Array(15).fill('’'.repeat(69)).join('\n')
+  send({ t: 'history', why: 'asked', chat: 'thread', turns: [{ user: '', reply: text + '\nlast row' }] })
+  await page.waitForFunction(body => window.hud.body === body, text)
+  await gesture(2)
+  await page.waitForFunction(() => window.hud.body === 'last row')
+  assert.equal(received.filter(m => m.t === 'bt-start').length, 4)
   assert.equal(received.filter(m => m.t === 'stop').length, 1)
   assert.equal(received.filter(m => m.t === 'reload' || m.t === 'new-chat').length, 0)
   assert.ok(traces.some(line => line.includes('focus queue ms=')))

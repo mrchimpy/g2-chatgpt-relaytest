@@ -4,7 +4,8 @@
 //   open          prepare a fresh conversation with both inputs idle
 //   single tap    start dictation, tap again to send, or select a menu item
 //   swipe up/down scroll the conversation by a screen
-//   double tap    menu (while talking: cancel)
+//   double tap    cancel a recording, back out of a list, or focus the FaceClaw switcher
+//   tap then hold FaceClaw window menu with relay actions (stock host: double tap)
 //   menu Exit    close the HUD immediately; first item is selected by default
 // Talking waits until the reply has finished: a turn started over a streaming
 // reply took that reply for its own. Every start carries the conversation the
@@ -13,7 +14,7 @@
 // Refresh in the menu asks the page to drop a stuck turn and resend the
 // conversation; if it doesn't answer, the app reloads chatgpt.com.
 // An unsent recording is discarded at 60 seconds.
-// Leave long presses and releases to the host.
+// FaceClaw recognizes tap-then-hold itself. Never start a timer on a single tap.
 //
 // The screen has a dim status line and the conversation. Standard also has
 // a hint footer. Only the visible screen of the conversation is ever
@@ -33,6 +34,8 @@ import {
   TextContainerProperty,
   ListContainerProperty,
   ListItemContainerProperty,
+  MenuContainerProperty,
+  MenuItemProperty,
   CreateStartUpPageContainer,
   RebuildPageContainer,
   TextContainerUpgrade,
@@ -57,6 +60,26 @@ const CACHE_TURNS = 20
 
 const bridge = await waitForEvenAppBridge()
 
+// A FaceClaw window menu is owned by the host. An ordinary Even host
+// still needs our list-based menu and the original double-tap binding.
+type FaceclawHost = {
+  addWindowLifecycleListener?: (cb: (event: { type: string }) => void) => void
+  returnToAppSwitcher?: () => void
+  createLayout?: (page: ReturnType<typeof mainPage>) => Promise<boolean>
+  replaceLayout?: (page: ReturnType<typeof mainPage>) => Promise<boolean>
+}
+function faceclawHost(): FaceclawHost | undefined {
+  try {
+    return (globalThis as { getFaceclawExtensions?: () => FaceclawHost }).getFaceclawExtensions?.()
+  } catch {
+    return undefined
+  }
+}
+const host = faceclawHost()
+const nativeMenu = typeof host?.returnToAppSwitcher === 'function'
+const canExtend = nativeMenu && typeof host?.createLayout === 'function' && typeof host.replaceLayout === 'function'
+const menuHint = nativeMenu ? 'Tap then hold: menu' : '2 taps: menu'
+
 // --- layout ------------------------------------------------------------------
 // Measured in the simulator: body lines are ~27.3 px apart; a bare status or
 // hint line needs 28 px and clips below that.
@@ -65,22 +88,26 @@ const DISPLAY_KEY = 'chatrelay.display'
 const PROFILES = {
   standard: { name: 'Standard', lines: 8, footer: true },
   compact: { name: 'Compact A', lines: 9, footer: false },
+  extended: { name: 'Compact A Extended', lines: 15, footer: false },
 } as const
 type Profile = keyof typeof PROFILES
 
 async function preferredProfile(): Promise<Profile> {
   if (params.get('lines') === '8') return 'standard'
   if (params.get('lines') === '9') return 'compact'
+  if (canExtend && params.get('lines') === '15') return 'extended'
   // A WebView can keep the display choice across a simulator restart that
   // clears the SDK store. The SDK also covers launches on a different port.
   try {
     const local = localStorage.getItem(DISPLAY_KEY)
     if (local === 'standard' || local === 'compact') return local
+    if (local === 'extended') return canExtend ? 'extended' : 'compact'
   } catch {
     // Some WebViews do not expose origin storage.
   }
   try {
     const saved = await bridge.getLocalStorage(DISPLAY_KEY)
+    if (saved === 'extended' && canExtend) return 'extended'
     return saved === 'standard' ? 'standard' : 'compact'
   } catch {
     return 'compact'
@@ -108,6 +135,23 @@ const box = (ids: { containerID: number; containerName: string }, y: number, h: 
     isEventCapture: capture ? 1 : 0,
   })
 
+// Share the order, labels and handlers across both menus. The SDK reserves
+// item ID zero. Exit stays first, so tap-then-hold followed by tap exits.
+const EXIT_MENU_ITEM = { name: 'Exit', run: () => void closeHudImmediately() }
+const MENU: ListPage = {
+  title: 'Menu',
+  items: [
+    EXIT_MENU_ITEM,
+    { name: 'New chat', run: () => newChat() },
+    { name: 'Chat history', run: () => listChats() },
+    { name: 'Refresh', run: () => refresh() },
+    { name: 'Jump to latest turn', run: () => showLatestTurn() },
+    { name: 'Go to beginning', run: () => startReading(0) },
+    { name: 'Display', submenu: displayPage },
+    { name: 'Back', run: () => {} },
+  ],
+}
+
 // Body content stays empty in create/rebuild: those calls fail well below the
 // 2 KB an update accepts, so the text follows in a separate update.
 // The simulator moves the text by up to 16 px on a swipe. Use horizontal
@@ -116,17 +160,31 @@ const box = (ids: { containerID: number; containerName: string }, y: number, h: 
 const STATUS_H = LINE_PX
 function mainPage(mode: Profile) {
   const { footer } = PROFILES[mode]
-  const bottom = footer ? 288 - LINE_PX : 288
+  // The extension lifts the stock 288 px height limit. The status row,
+  // text width, font and wrapping stay identical to Compact A.
+  const bottom = mode === 'extended' ? 452 : footer ? 288 - LINE_PX : 288
   const textObject = [
     box(STATUS, 0, STATUS_H, 2, false),
     box(BODY, STATUS_H, bottom - STATUS_H, 4, true, '', BODY_MARGIN),
   ]
   if (footer) textObject.push(box(HINT, bottom, LINE_PX, 1, false))
-  return { containerTotalNum: textObject.length, textObject }
+  const menuObject = nativeMenu ? new MenuContainerProperty({
+    menuItems: MENU.items.map((item, index) => new MenuItemProperty({ itemID: index + 1, itemName: item.name })),
+  }) : undefined
+  return { containerTotalNum: textObject.length, textObject, menuObject }
 }
 
 const createPage = (mode: Profile) => bridge.createStartUpPageContainer(new CreateStartUpPageContainer(mainPage(mode)))
-let startupResult = await createPage(profile)
+// FaceClaw's layout API accepts the SDK's container shape. Only the tall
+// preset uses it. A refused extension must leave an ordinary usable HUD.
+async function extendedPage(method: 'createLayout' | 'replaceLayout') {
+  const apply = host?.[method]
+  if (!canExtend || !apply) return false
+  return acknowledged(() => apply.call(host, mainPage('extended')))
+}
+
+if (profile === 'extended' && !await extendedPage('createLayout')) profile = 'compact'
+let startupResult = profile === 'extended' ? 0 : await createPage(profile)
 // Retry only invalid or oversize layouts. Never start a turn without a HUD.
 if (profile === 'compact' && (startupResult === 1 || startupResult === 2)) {
   profile = 'standard'
@@ -345,7 +403,7 @@ function statusLine(at: number, total: number): string {
         return `■ #${turn} done · ${last?.reply.length ?? 0} ch · ${secs(st.doneAt - st.stoppedAt)}s${tag}${pos}`
       }
       const title = st.title && st.title !== 'ChatGPT' ? `${clip(st.title, 20)} · ` : ''
-      if (!layout.footer && !turn && chatSetup === 'ready') return '● New chat · Tap: talk · 2 taps: menu'
+      if (!layout.footer && !turn && chatSetup === 'ready') return `● New chat · Tap: talk · ${menuHint}`
       return `● ${turn ? `${title}Turn ${turn}` : 'New chat'}${tag}${pos}`
     }
     case 'starting':
@@ -383,7 +441,7 @@ function noticeLine(): string {
 function hintLine(): string {
   if (st.list) return 'Swipe: select · Tap: open · 2 taps: back'
   if (btTest) return btTest === 'active' ? 'Tap: stop · 2 taps: cancel'
-    : btTest === 'pending' ? '2 taps: cancel' : '2 taps: menu'
+    : btTest === 'pending' ? '2 taps: cancel' : menuHint
   const notice = noticeLine()
   if (notice) return notice
   switch (st.phase) {
@@ -392,9 +450,9 @@ function hintLine(): string {
       return TALK_HINT
     case 'waiting':
     case 'replying':
-      return 'Swipe: scroll · 2 taps: menu'
+      return `Swipe: scroll · ${menuHint}`
     default:
-      return 'Tap: talk · Swipe: scroll · 2 taps: menu'
+      return `Tap: talk · Swipe: scroll · ${menuHint}`
   }
 }
 
@@ -465,25 +523,10 @@ function render() {
 }
 
 // --- menu and chat list ------------------------------------------------------
-// Keep the relay's double-tap menu separate from the firmware's contextual
-// menu. Put Exit first so a single tap on the default selection closes it.
-const EXIT_MENU_ITEM = { name: 'Exit', run: () => void closeHudImmediately() }
-const MENU: ListPage = {
-  title: 'Menu',
-  items: [
-    EXIT_MENU_ITEM,
-    { name: 'New chat', run: () => newChat() },
-    { name: 'Chat history', run: () => listChats() },
-    { name: 'Refresh', run: () => refresh() },
-    { name: 'Jump to latest turn', run: () => showLatestTurn() },
-    { name: 'Go to beginning', run: () => startReading(0) },
-    { name: 'Display', submenu: displayPage },
-    { name: 'Back', run: () => {} },
-  ],
-}
-
 function displayPage(): ListPage {
-  const items: ListItem[] = (['standard', 'compact'] as const).map(display => ({
+  const modes: Profile[] = ['standard', 'compact']
+  if (canExtend) modes.push('extended')
+  const items: ListItem[] = modes.map(display => ({
     name: `${profile === display ? '● ' : ''}${PROFILES[display].name} (${PROFILES[display].lines} lines)`,
     display,
   }))
@@ -554,7 +597,11 @@ async function closeList(pick?: number) {
   // body updates to a menu. Commit the preference only after the SDK accepts it.
   const rebuild = (mode: Profile) => bridge.rebuildPageContainer(new RebuildPageContainer(mainPage(mode))).catch(() => false)
   let next = requested
-  if (!await rebuild(next)) {
+  if (next === 'extended' && !await extendedPage('replaceLayout')) {
+    if (revision !== pageRevision) return
+    next = 'compact'
+  }
+  if (next !== 'extended' && !await rebuild(next)) {
     if (revision !== pageRevision || next === 'standard') return
     next = 'standard'
     if (!await rebuild(next)) return
@@ -577,7 +624,7 @@ async function closeList(pick?: number) {
   st.list = null
   shown.status = shown.body = shown.hint = ''
   if (selected && 'run' in selected) selected.run()
-  if (next !== requested) flash('Compact unavailable · Using Standard')
+  if (next !== requested) flash(`${PROFILES[requested].name} unavailable · Using ${PROFILES[next].name}`)
   render()
 }
 
@@ -1428,15 +1475,13 @@ async function closeHudImmediately() {
     // If the SDK refuses to close, leave the plugin usable.
   }
   closingHud = false
-  await closeList()
+  if (st.list) await closeList()
   flash('Could not close HUD · Try again', 3000)
 }
 
 // FaceClaw also emits hidden/visible on screen changes. Only focused means
 // the app owns input again. Stock hosts keep using the regular SDK events.
-type WindowEvents = { addWindowLifecycleListener?: (cb: (event: { type: string }) => void) => void }
 try {
-  const host = (globalThis as { getFaceclawExtensions?: () => WindowEvents }).getFaceclawExtensions?.()
   if (host?.addWindowLifecycleListener) {
     host.addWindowLifecycleListener(({ type }) => {
       if (type === 'blurred' || type === 'hidden') loseFocus()
@@ -1456,6 +1501,18 @@ try {
   // The SDK foreground events still work without optional extensions.
 }
 
+function leaveConversation() {
+  if (host?.returnToAppSwitcher) {
+    try {
+      host.returnToAppSwitcher()
+      return
+    } catch {
+      // If the host bridge is unavailable, keep Exit and the other actions accessible.
+    }
+  }
+  void openList(btTest ? { title: 'Menu', items: [EXIT_MENU_ITEM, { name: 'Back', run: () => {} }] } : MENU)
+}
+
 bridge.onEvenHubEvent(event => {
   if (closingHud) return
   const system = eventTypeOf(event.sysEvent)
@@ -1466,6 +1523,21 @@ bridge.onEvenHubEvent(event => {
     return
   }
   if (away) return
+  // Tap-then-hold also emits long-press and release events. FaceClaw
+  // already shows the menu. Act only on a confirmed selection, never on
+  // either raw gesture or on a stale selection during capture.
+  const talking = st.phase === 'listening' || st.phase === 'starting'
+  if (event.menuItemClickEvent) {
+    const id = event.menuItemClickEvent.itemID
+    if (!nativeMenu || st.list || talking || capturing || pendingStopIntent ||
+        btTest === 'pending' || btTest === 'active' || !id || !Number.isInteger(id)) return
+    const item = MENU.items[id - 1]
+    if (!item || (btTest && item !== EXIT_MENU_ITEM)) return
+    if ('submenu' in item) return void openList(item.submenu())
+    if ('run' in item) item.run()
+    if (!closingHud) render()
+    return
+  }
   if (btTest && !st.list) {
     if (event.audioEvent) return
     const type = eventTypeOf(event.sysEvent) ?? eventTypeOf(event.textEvent)
@@ -1473,7 +1545,7 @@ bridge.onEvenHubEvent(event => {
       if (type === OsEventTypeList.DOUBLE_CLICK_EVENT ||
           (btTest === 'active' && type === OsEventTypeList.CLICK_EVENT)) finishBtTest('ended', true)
     } else if (type === OsEventTypeList.DOUBLE_CLICK_EVENT) {
-      void openList({ title: 'Menu', items: [EXIT_MENU_ITEM, { name: 'Back', run: () => {} }] })
+      leaveConversation()
     }
     return
   }
@@ -1493,10 +1565,9 @@ bridge.onEvenHubEvent(event => {
     return
   }
   const type = eventTypeOf(event.sysEvent) ?? eventTypeOf(event.textEvent)
-  const talking = st.phase === 'listening' || st.phase === 'starting'
   switch (type) {
     case OsEventTypeList.DOUBLE_CLICK_EVENT:
-      return void (talking ? stopTalk(false) : openList(MENU))
+      return talking ? void stopTalk(false) : leaveConversation()
     case OsEventTypeList.CLICK_EVENT:
       if (st.ws === 'stalled') return connect(true)
       // The host already distinguishes single and double taps. While the SDK

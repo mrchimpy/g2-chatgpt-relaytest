@@ -1,10 +1,27 @@
 # English fork build and install
 
-## FaceClaw trial · Plugin 0.6.12 with Android 0.6.7
+## FaceClaw trial · Plugin 0.6.13 with Android 0.6.7
 
-For the 0.6.11 → 0.6.12 update, keep the existing Android 0.6.7 installation and its pairing. Close My Relay fully before installing the new EHPK through FaceClaw. Skip the Android setup steps if already paired.
+For an existing 0.6.12 installation, keep FaceClaw, G2 Relay Trial and your pairing. In the old My Relay, double-tap and select **Exit**. Extract the new EHPK to Download, then use **FaceClaw → Files → Internal storage → Download** to install it over the same package. Open My Relay again. Skip the pairing steps below if already paired.
 
-This branch uses tap controls on both FaceClaw and the Even host. Opening My Relay prepares the chat and leaves both microphones idle. A single tap starts recording. Wait for **Recording over BT** or **Recording over G2**, speak, then tap once to send. Double-tap while recording to discard the turn. Outside recording, double-tap opens the menu with Exit selected. Hold and release have no relay action. Swiping, the Compact A layout and reading position work as in 0.6.8.
+### Controls on FaceClaw
+
+| Gesture | Action |
+| --- | --- |
+| Tap in the chat | Start recording. Wait for **Recording over BT** or **Recording over G2**, speak, then tap again to send. |
+| Double-tap during preparation or recording | Discard the prompt and stay in the chat. |
+| Double-tap in the chat outside recording | Focus the app switcher. Return to the same chat and reading position. Submitted replies can finish while you are away. |
+| Tap once, then press and hold on the second tap | Open the FaceClaw window menu. **Exit** is first. **Show phone UI** follows the relay commands. |
+| Double-tap in a menu or list | Go back one level. |
+| Swipe | Page through the conversation or move the menu selection. |
+
+A hold by itself belongs to FaceClaw. The stock Even host keeps its double-tap menu when idle.
+
+### Display
+
+Choose **Display** in the menu. Standard keeps eight conversation lines and its footer. Compact A remains the default with nine lines. **Compact A Extended (15 lines)** uses the extra height in FaceClaw Full Screen. It keeps Compact A’s font, line spacing, wrapping, horizontal margins and status line. The plugin saves the selection and preserves your reading position.
+
+If FaceClaw declines the taller layout, My Relay falls back to Compact A. If the last line is cut off in a smaller view, choose Compact A. The nine-line layout returns immediately. FaceClaw 0.9.1 reserves the taller window until you choose **Exit** and reopen My Relay. Switching apps keeps the window open.
 
 ### Install and pair on Android
 
@@ -18,12 +35,13 @@ This branch uses tap controls on both FaceClaw and the Even host. Opening My Rel
 
 ### Switcher and device checks
 
-- Open the switcher while idle, return and tap once. Confirm recording starts without a new chat. Repeat while preparing and while recording. Both should discard the unsent prompt and leave the next tap ready.
+- Test both the R1 and a glasses touchpad. Double-tap while idle, return from the switcher, and tap once. Confirm recording starts in the same chat. Double-tap while preparing and again during a separate recording. Both should discard the unsent prompt and leave the next tap ready.
+- In Full Screen, tap once and hold the second tap. Check that one menu opens without starting a recording. Choose **Display → Compact A Extended**. Scroll through a numbered reply with at least 31 lines. Check the bottom row, page boundaries in both directions, and the saved setting after exiting and reopening. Switch to Compact A while partway through the reply and verify the first visible line stays in place.
 - Switch away just after sending, then while reading a long streaming reply. Return and confirm the answer and scroll position are preserved. Ask a follow-up in the same chat.
 - Returning to the relay checks the connection in the background. Normally the check times out in two seconds. Tapping while it is pending starts the microphone immediately and gives the phone three seconds from the tap to respond. A response clears this timeout. The separate 15-second dictation preparation limit still applies.
 - If the phone stays silent, My Relay cancels any unsent recording and tries a second connection in a Web Worker when supported. Both connections use the same launch ID. The second proves pairing again. The first stays open until the broker admits the second. If the backup fails, the first can still recover using a late reply or a phone resume event. Bring FaceClaw to the foreground on the phone if recovery stalls. Wait for the chat or tap to retry when prompted. A new recording always requires another tap.
 - With earbuds connected, tap once and wait for **Recording over BT**. Pause for several seconds, then tap again. Confirm one prompt arrives in ChatGPT. Double-tap during the next recording and verify that the prompt is discarded and the menu stays closed.
-- Disconnect the headset between turns and repeat with **Recording over G2**. Reconnect the headset and check for **Recording over BT** in the same chat. Check a follow-up and scroll through a long reply as it finishes. Double-tap while idle and tap Exit.
+- Disconnect the headset between turns and repeat with **Recording over G2**. Reconnect the headset and check for **Recording over BT** in the same chat. Check a follow-up and scroll through a long reply as it finishes. While idle, tap once, hold the second tap and choose **Exit**.
 - A recording under 0.8 seconds or one left open for 60 seconds is cancelled. Silence never submits a message. A host notification that the plugin left the foreground cancels an unsent recording. A reply already submitted continues normally.
 
 ### Isolating a phone background stall
@@ -35,12 +53,10 @@ Keep the phone unlocked and the earbuds connected. Start each run by closing and
 
 This trial samples the connection once about 70 seconds after the first connection when idle. It compares a local browser message with a round trip to the companion. The sample neither records audio nor triggers recovery. The phone console includes timing and visibility under `[G2Focus]`. No extra diagnostics appear on the glasses.
 
-Run this in PowerShell before opening My Relay. Replace `SERIAL` with the chosen entry from `adb devices`. Stop with Ctrl+C. The filter removes the WebView source location that FaceClaw appends to console lines.
+Run this before opening My Relay. It works in Termux with ADB connected to the phone on port 5555. Substitute the device listed by `adb devices` if different. Stop with Ctrl+C.
 
-```powershell
-adb -s "SERIAL" logcat -T 1 -v time G2RelayMic:I G2RelayTurn:I FaceclawEvenHubConsole:I '*:S' |
-  Where-Object { $_ -match 'G2RelayMic|G2RelayTurn|\[G2Focus\]' } |
-  ForEach-Object { $_ -replace ' \([^ ]*:\d+\)$', '' }
+```sh
+adb -s 127.0.0.1:5555 logcat -T 1 -v time G2RelayMic:I G2RelayTurn:I FaceclawEvenHubConsole:I "*:S"
 ```
 
 ## Plugin 0.6.8 with Android 0.6.5
