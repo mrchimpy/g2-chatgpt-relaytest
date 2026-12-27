@@ -65,7 +65,7 @@ jobs:
           chmod +x gradlew
           mkdir -p ../artifacts
           if [ "$GITHUB_REF_NAME" = "trial/faceclaw" ]; then
-            ./gradlew --no-daemon testBtTrialUnitTest assembleBtTrial
+            ./gradlew --no-daemon testDebugUnitTest assembleBtTrial
             cp app/build/outputs/apk/btTrial/*.apk ../artifacts/g2-relay-trial-0.6.6.apk
             exit 0
           fi
