@@ -1,8 +1,8 @@
 # English fork build and install
 
-## FaceClaw trial · Plugin 0.6.13 with Android 0.6.7
+## FaceClaw trial · Plugin 0.6.14 with Android 0.6.7
 
-For an existing 0.6.12 installation, keep FaceClaw, G2 Relay Trial and your pairing. In the old My Relay, double-tap and select **Exit**. Extract the new EHPK to Download, then use **FaceClaw → Files → Internal storage → Download** to install it over the same package. Open My Relay again. Skip the pairing steps below if already paired.
+For an existing installation, keep FaceClaw, G2 Relay Trial and your pairing. In My Relay 0.6.13, tap once, hold the second tap and select **Exit**. In 0.6.12, double-tap to reach **Exit**. Extract the new EHPK to Download, then use **FaceClaw → Files → Internal storage → Download** to install it over the same package. Open My Relay again. Skip the pairing steps below if already paired.
 
 ### Controls on FaceClaw
 
@@ -13,13 +13,15 @@ For an existing 0.6.12 installation, keep FaceClaw, G2 Relay Trial and your pair
 | Double-tap in the chat outside recording | Focus the app switcher. Return to the same chat and reading position. Submitted replies can finish while you are away. |
 | Tap once, then press and hold on the second tap | Open the FaceClaw window menu. **Exit** is first. **Show phone UI** follows the relay commands. |
 | Double-tap in a menu or list | Go back one level. |
-| Swipe | Page through the conversation or move the menu selection. |
+| Swipe | Page through the conversation with a brief bounce, or move the menu selection. |
 
 A hold by itself belongs to FaceClaw. The stock Even host keeps its double-tap menu when idle.
 
 ### Display
 
 Choose **Display** in the menu. Standard keeps eight conversation lines and its footer. Compact A remains the default with nine lines. **Compact A Extended (15 lines)** uses the extra height in FaceClaw Full Screen. It keeps Compact A’s font, line spacing, wrapping, horizontal margins and status line. The plugin saves the selection and preserves your reading position.
+
+The body moves briefly on each swipe, including when you reach the first or last page. The header and footer stay in place. See [display verification](display-density-enhancement.md) for the movement and paging checks.
 
 If FaceClaw declines the taller layout, My Relay falls back to Compact A. If the last line is cut off in a smaller view, choose Compact A. The nine-line layout returns immediately. FaceClaw 0.9.1 reserves the taller window until you choose **Exit** and reopen My Relay. Switching apps keeps the window open.
 
@@ -36,7 +38,7 @@ If FaceClaw declines the taller layout, My Relay falls back to Compact A. If the
 ### Switcher and device checks
 
 - Test both the R1 and a glasses touchpad. Double-tap while idle, return from the switcher, and tap once. Confirm recording starts in the same chat. Double-tap while preparing and again during a separate recording. Both should discard the unsent prompt and leave the next tap ready.
-- In Full Screen, tap once and hold the second tap. Check that one menu opens without starting a recording. Choose **Display → Compact A Extended**. Scroll through a numbered reply with at least 31 lines. Check the bottom row, page boundaries in both directions, and the saved setting after exiting and reopening. Switch to Compact A while partway through the reply and verify the first visible line stays in place.
+- In Full Screen, tap once and hold the second tap. Check that one menu opens without starting a recording. Choose **Display → Compact A Extended**. Scroll through a numbered reply with at least 31 lines. Swipe in both directions, then try to move past each end. Watch for a short bounce without a right-edge flash, check the bottom row and verify the saved setting after exiting and reopening. Switch to Compact A while partway through the reply and verify the first visible line stays in place.
 - Switch away just after sending, then while reading a long streaming reply. Return and confirm the answer and scroll position are preserved. Ask a follow-up in the same chat.
 - Returning to the relay checks the connection in the background. Normally the check times out in two seconds. Tapping while it is pending starts the microphone immediately and gives the phone three seconds from the tap to respond. A response clears this timeout. The separate 15-second dictation preparation limit still applies.
 - If the phone stays silent, My Relay cancels any unsent recording and tries a second connection in a Web Worker when supported. Both connections use the same launch ID. The second proves pairing again. The first stays open until the broker admits the second. If the backup fails, the first can still recover using a late reply or a phone resume event. Bring FaceClaw to the foreground on the phone if recovery stalls. Wait for the chat or tap to retry when prompted. A new recording always requires another tap.

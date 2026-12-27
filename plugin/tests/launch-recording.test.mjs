@@ -56,6 +56,22 @@ async function fixture(t, {
   const sockets = []
   const shutdowns = []
   const display = new Map()
+  const motion = []
+  let rejectFrame = false
+  function install(page) {
+    const body = page.textObject.find(c => c.containerName === 'body')
+    if (body?.content && rejectFrame) {
+      rejectFrame = false
+      return false
+    }
+    currentPage = page
+    display.clear()
+    for (const c of page.textObject) {
+      if (c.content) display.set(c.containerName, c.content)
+    }
+    if (body?.content) motion.push(page)
+    return true
+  }
   const updates = []
   let releaseUpdate
 
@@ -102,10 +118,8 @@ async function fixture(t, {
     },
     async rebuildPageContainer(page) {
       if (rejects(page)) return false
-      currentPage = page
-      display.clear()
       events.push('rebuild-page')
-      return true
+      return install(page)
     },
     async textContainerUpgrade(update) {
       assert.ok(currentPage.textObject.some(c => c.containerID === update.containerID), 'update requires a visible container')
@@ -210,10 +224,8 @@ async function fixture(t, {
       },
       async replaceLayout(page) {
         if (rejectExtended) return false
-        currentPage = page
-        display.clear()
         events.push('replaced-tall')
-        return true
+        return install(page)
       },
     }) : undefined,
     layout,
@@ -248,7 +260,8 @@ async function fixture(t, {
     if (messages.filter(message => message.t === 'new-chat').length > previousNewChats) await receive(FRESH_HISTORY)
   }
   return {
-    events, microphones, frames, shutdowns, sockets, display, updates, traces,
+    events, microphones, frames, shutdowns, sockets, display, updates, traces, motion,
+    rejectNextFrame() { rejectFrame = true },
     async browser(type, visibility = 'visible') {
       document.visibilityState = visibility
       document.dispatchEvent(new Event(type))
@@ -2119,6 +2132,105 @@ test('FaceClaw double tap lets a submitted reply finish offscreen', async t => {
   assert.equal(f.sent('stop').length, 1)
   assert.equal(f.sent('cancel').length, 0)
   assert.equal(f.sent('new-chat').length, 0)
+})
+
+for (const [profile, rows] of [['standard', 8], ['compact', 9], ['extended', 15]]) {
+  test('FaceClaw ' + profile + ' bounces both ways on page turns and at both limits', async t => {
+    const storage = new Map([[DISPLAY_KEY, profile]])
+    const f = await fixture(t, { storage, faceClaw: true })
+    await f.ready({ history: FRESH_HISTORY })
+    await showRows(f, rows + 1)
+    const original = f.page()
+    const bottom = original.textObject[1].height + 28
+    for (const dir of [GESTURE.up, GESTURE.down, GESTURE.down, GESTURE.up]) {
+      const start = f.motion.length
+      await swipe(f, dir)
+      const frames = f.motion.slice(start)
+      const expected = dir === GESTURE.down ? rowNumbers(rows + 1, rows + 1) : rowNumbers(1, rows)
+      const offsets = frames.map(frame => frame.textObject[1].yPosition - 28)
+      assert.equal(offsets.at(-1), 0)
+      const [out, peak, back] = offsets.map(n => dir === GESTURE.down ? -n : n)
+      assert.ok(out > 0 && peak > out && peak > back && back > 0)
+      for (const frame of frames) {
+        const [header, body, footer] = frame.textObject
+        assert.equal(header.yPosition, 0)
+        assert.equal(footer?.yPosition, original.textObject[2]?.yPosition)
+        assert.deepEqual(frame.menuObject, original.menuObject)
+        assert.equal(body.content, expected, 'no blank frame or repeated line')
+        assert.equal(body.yPosition + body.height, bottom)
+        assert.equal(body.width, 568)
+        assert.ok(body.height >= rows * 27, 'no internal scroll or right-edge bar')
+        assert.equal(body.isEventCapture, 1)
+      }
+    }
+    assert.equal(f.events.includes('replaced-tall'), profile === 'extended')
+    assertIdle(f)
+  })
+}
+
+test('FaceClaw fast reversals, menu opening and focus changes retire stale bounce frames', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await showRows(f, 45)
+  for (const dir of [GESTURE.down, GESTURE.down, GESTURE.up]) {
+    await f.textGesture(dir)
+    await f.advance(50)
+  }
+  assert.equal(f.display.get('body'), rowNumbers(10, 18))
+  assert.ok(f.page().textObject[1].yPosition > 28)
+  await f.gesture(GESTURE.double)
+  const count = f.motion.length
+  await f.advance(400)
+  assert.equal(f.motion.length, count)
+  await refocus(f)
+  assert.equal(f.page().textObject[1].yPosition, 28)
+  assert.equal(f.display.get('body'), rowNumbers(10, 18))
+  await f.textGesture(GESTURE.up)
+  await f.action('Display')
+  await f.advance(240)
+  assert.equal(f.items()[2], 'Compact A Extended (15 lines)')
+  await f.select(2)
+  await f.advance(240)
+  assert.equal(f.display.get('body'), rowNumbers(1, 15))
+  assert.equal(f.page().textObject[1].yPosition, 28)
+})
+
+test('A streaming reply can finish during a bounce without reverting text or moving the reader', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await streamAnswer(f, rowNumbers(1, 10))
+  await f.textGesture(GESTURE.down)
+  await f.advance(50)
+  await f.receive({ t: 'reply', text: rowNumbers(1, 29), done: true, chat: HISTORY.chat })
+  await f.advance(250)
+  assert.equal(f.display.get('body'), rowNumbers(9, 17))
+  assert.equal(f.page().textObject[1].yPosition, 28)
+  assert.match(f.display.get('status'), /done/)
+})
+
+test('Refused FaceClaw animation frames restore the body before normal updates resume', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await showRows(f, 20)
+  await f.textGesture(GESTURE.down)
+  assert.ok(f.page().textObject[1].yPosition < 28)
+  f.rejectNextFrame()
+  await f.advance(300)
+  assert.equal(f.display.get('body'), rowNumbers(10, 18))
+  assert.equal(f.page().textObject[1].yPosition, 28)
+  await swipe(f, GESTURE.down)
+  assert.equal(f.display.get('body'), rowNumbers(19, 20))
+})
+
+test('Stock Even swipes rely on the native bounce and never rebuild the page', async t => {
+  const f = await fixture(t)
+  await f.ready({ history: FRESH_HISTORY })
+  await showRows(f, 20)
+  await swipe(f, GESTURE.up)
+  await swipe(f, GESTURE.down)
+  assert.equal(f.display.get('body'), rowNumbers(10, 18))
+  assert.equal(f.motion.length, 0)
+  assert.ok(!f.events.includes('rebuild-page'))
 })
 
 test('Compact A Extended uses the tall canvas, preserves the reading anchor and remembers the choice', async t => {

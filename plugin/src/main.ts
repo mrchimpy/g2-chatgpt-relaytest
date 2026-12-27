@@ -20,8 +20,8 @@
 // a hint footer. Only the visible screen of the conversation is ever
 // sent to the glasses: a container takes ~2 KB per update and less when the
 // page is rebuilt, and the firmware ignores partial updates (experiment 6 in
-// docs/界面改造方案.md). The conversation receives swipes directly so the
-// native bounce confirms direction. The plugin changes pages in full steps.
+// docs/界面改造方案.md). The body receives swipes directly. Even Hub
+// animates them itself. FaceClaw needs the plugin to move the text.
 //
 // Audio goes to the broker as binary 16 kHz s16le frames, framed by
 // {t: "start"} and {t: "stop"}. The page answers with {t: "status"},
@@ -152,22 +152,24 @@ const MENU: ListPage = {
   ],
 }
 
-// Body content stays empty in create/rebuild: those calls fail well below the
-// 2 KB an update accepts, so the text follows in a separate update.
+// Stock BLE page builds have a tighter size limit than text upgrades, so
+// only FaceClaw's locally rendered swipe frames include their content.
 // The simulator moves the text by up to 16 px on a swipe. Use horizontal
 // margins instead of all-sided padding to leave 16 px (Standard) or 17 px
 // (Compact A) for the bounce within the body, without a scrollbar.
 const STATUS_H = LINE_PX
-function mainPage(mode: Profile) {
+type HudText = { status: string; body: string; hint: string }
+function mainPage(mode: Profile, text?: HudText, offset = 0) {
   const { footer } = PROFILES[mode]
   // The extension lifts the stock 288 px height limit. The status row,
   // text width, font and wrapping stay identical to Compact A.
   const bottom = mode === 'extended' ? 452 : footer ? 288 - LINE_PX : 288
+  const bodyY = STATUS_H + offset
   const textObject = [
-    box(STATUS, 0, STATUS_H, 2, false),
-    box(BODY, STATUS_H, bottom - STATUS_H, 4, true, '', BODY_MARGIN),
+    box(STATUS, 0, STATUS_H, 2, false, text?.status),
+    box(BODY, bodyY, bottom - bodyY, 4, true, text?.body, BODY_MARGIN),
   ]
-  if (footer) textObject.push(box(HINT, bottom, LINE_PX, 1, false))
+  if (footer) textObject.push(box(HINT, bottom, LINE_PX, 1, false, text?.hint))
   const menuObject = nativeMenu ? new MenuContainerProperty({
     menuItems: MENU.items.map((item, index) => new MenuItemProperty({ itemID: index + 1, itemName: item.name })),
   }) : undefined
@@ -177,10 +179,10 @@ function mainPage(mode: Profile) {
 const createPage = (mode: Profile) => bridge.createStartUpPageContainer(new CreateStartUpPageContainer(mainPage(mode)))
 // FaceClaw's layout API accepts the SDK's container shape. Only the tall
 // preset uses it. A refused extension must leave an ordinary usable HUD.
-async function extendedPage(method: 'createLayout' | 'replaceLayout') {
+async function extendedPage(method: 'createLayout' | 'replaceLayout', page = mainPage('extended')) {
   const apply = host?.[method]
   if (!canExtend || !apply) return false
-  return acknowledged(() => apply.call(host, mainPage('extended')))
+  return acknowledged(() => apply.call(host, page))
 }
 
 if (profile === 'extended' && !await extendedPage('createLayout')) profile = 'compact'
@@ -471,6 +473,24 @@ async function acknowledged(operation: () => Promise<boolean>): Promise<boolean>
   }
 }
 
+// In FaceClaw a fitting text box receives boundary events without any motion.
+// Move just the body, including on the first/last page. Keep its bottom fixed
+// and use less travel toward the header than toward the spare space below.
+const SWIPE_FRAMES = [
+  { until: 45, scale: 0.6 },
+  { until: 95, scale: 1 },
+  { until: 160, scale: 0.5 },
+]
+let bounce: { started: number; peak: number } | null = null
+
+function replaceChat(mode: Profile, text?: HudText, offset = 0) {
+  const page = mainPage(mode, text, offset)
+  // Calling replaceLayout on a short page would permanently enlarge the
+  // window for this launch. Keep Standard and Compact A on the stock API.
+  return mode === 'extended' ? extendedPage('replaceLayout', page)
+    : acknowledged(() => bridge.rebuildPageContainer(new RebuildPageContainer(page)))
+}
+
 const shown = { status: '', body: '', hint: '' }
 let renderEpoch = 0
 function redraw() {
@@ -502,6 +522,34 @@ function render() {
         status: statusLine(index + 1, pages.length),
         body: btTest && !layout.footer ? hintLine() : lines.slice(start, end).join('\n'),
         hint: layout.footer ? hintLine() : '',
+      }
+      if (bounce) {
+        // Send a complete page in one call. Never blank the screen between
+        // frames. Re-read current text each time so a live reply stays live.
+        const { started, peak } = bounce
+        const elapsed = performance.now() - started
+        const frame = SWIPE_FRAMES.find(f => elapsed < f.until)
+        const offset = frame ? Math.round(peak * frame.scale) : 0
+        const ok = await replaceChat(profile, next, offset)
+        if (epoch !== renderEpoch || revision !== pageRevision || away || closingHud) break
+        if (ok) {
+          Object.assign(shown, next)
+          if (!frame) bounce = null
+          else {
+            // Skip missed frames when the WebView wakes up late.
+            const wait = started + frame.until - performance.now()
+            if (wait > 0) await new Promise(r => setTimeout(r, wait))
+            if (epoch !== renderEpoch || revision !== pageRevision || away || closingHud) break
+            dirty = true
+          }
+          continue
+        }
+        // A refused frame must not strand the page at an offset. Restore
+        // ordinary geometry and fall back to individual text updates.
+        bounce = null
+        await replaceChat(profile)
+        if (epoch !== renderEpoch || revision !== pageRevision || away || closingHud) break
+        shown.status = shown.body = shown.hint = '\0'
       }
       for (const [key, ids] of [['body', BODY], ['status', STATUS], ['hint', HINT]] as const) {
         if (revision !== pageRevision) break // a menu replaced this page during a BLE update
@@ -535,6 +583,7 @@ function displayPage(): ListPage {
 }
 
 async function openList(page: ListPage) {
+  bounce = null
   pageRevision++
   st.list = page
   await bridge.rebuildPageContainer(
@@ -595,16 +644,10 @@ async function closeList(pick?: number) {
   const revision = ++pageRevision
   // Keep the list active while rebuilding so a streaming reply cannot send
   // body updates to a menu. Commit the preference only after the SDK accepts it.
-  const rebuild = (mode: Profile) => bridge.rebuildPageContainer(new RebuildPageContainer(mainPage(mode))).catch(() => false)
   let next = requested
-  if (next === 'extended' && !await extendedPage('replaceLayout')) {
-    if (revision !== pageRevision) return
-    next = 'compact'
-  }
-  if (next !== 'extended' && !await rebuild(next)) {
+  while (!await replaceChat(next)) {
     if (revision !== pageRevision || next === 'standard') return
-    next = 'standard'
-    if (!await rebuild(next)) return
+    next = next === 'extended' ? 'compact' : 'standard'
   }
   if (revision !== pageRevision) return
   if (next !== profile) {
@@ -1001,6 +1044,8 @@ function restoreOriginal() {
 function loseFocus() {
   if (closingHud || away) return
   away = true
+  // Restore the resting layout on return without replaying the gesture.
+  if (bounce) bounce.started = -Infinity
   traceFocus('blur')
   clearProbe()
   if (btTest) finishBtTest('ended', true)
@@ -1456,11 +1501,14 @@ function eventTypeOf(envelope?: { eventType?: OsEventTypeList }): OsEventTypeLis
 }
 
 function scroll(dir: 1 | -1) {
-  const { pages, index } = readingPage()
+  const { lines, pages, index } = readingPage()
   const next = pages[index + dir]
-  if (!next) return
-  st.top = next.start
-  render()
+  if (next) st.top = next.start
+  if (nativeMenu && lines.length && !btTest) {
+    bounce = { started: performance.now(), peak: dir === 1 ? -6 : 10 }
+    // A second swipe immediately supersedes the old animation or BLE wait.
+    redraw()
+  } else if (next) render()
 }
 
 // The private beta can use immediate exit. Do not send a new turn or cancel

@@ -11,7 +11,7 @@ test('Exit is the first relay menu entry', () => {
 
 test('Exit returns before the conversation rebuild', () => {
   const close = source.slice(source.indexOf('async function closeList('), source.indexOf('const CHATS_PER_PAGE'))
-  assert.match(close, /if \(selected === EXIT_MENU_ITEM\) \{\s*selected\.run\(\)\s*return\s*\}[\s\S]*bridge\.rebuildPageContainer/)
+  assert.match(close, /if \(selected === EXIT_MENU_ITEM\) \{\s*selected\.run\(\)\s*return\s*\}[\s\S]*await replaceChat\(next\)/)
 })
 
 test('Exit requests immediate shutdown and does not request confirmation', () => {

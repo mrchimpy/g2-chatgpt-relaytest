@@ -50,10 +50,16 @@ test('FaceClaw origin signs R1 turns and recovers a silent page socket via a wor
       }
     }
     window.hud = {}
+    window.swipeY = []
     window.micCalls = 0
     window.switcherCalls = 0
     const layout = async page => {
       window.layout = JSON.parse(JSON.stringify(page))
+      window.hud = {}
+      for (const c of window.layout.textObject) {
+        window.hud[c.containerName] = c.content
+        if (c.containerName === 'body' && c.content) window.swipeY.push(c.yPosition)
+      }
       return true
     }
     window.getFaceclawExtensions = () => ({
@@ -208,6 +214,20 @@ test('FaceClaw origin signs R1 turns and recovers a silent page socket via a wor
   const hub = (type, jsonData) => page.evaluate(data => {
     window._listenEvenAppMessage({ type: 'listen_even_app_data', method: 'evenHubEvent', data })
   }, { type, jsonData })
+  const swipe = async (eventType, expected) => {
+    await page.evaluate(() => { window.swipeY = [] })
+    await hub('textEvent', { containerID: 2, containerName: 'body', eventType, faceclawInputSource: 'ring' })
+    await page.waitForFunction(() => window.swipeY.at(-1) === 28)
+    const ys = await page.evaluate(() => window.swipeY)
+    assert.ok(ys.some(y => eventType === 1 ? y > 28 : y < 28), 'visible directional bounce')
+    assert.equal(await page.evaluate(() => window.hud.body), expected)
+    assert.deepEqual(await page.evaluate(() => window.layout.menuObject.menuItems), menu)
+  }
+  // The short preset must accept a complete animated page via the SDK rebuild.
+  const compact = Array(9).fill('’'.repeat(69)).join('\n')
+  send({ t: 'history', why: 'asked', chat: 'thread', turns: [{ user: '', reply: compact }] })
+  await page.waitForFunction(body => window.hud.body === body, compact)
+  await swipe(1, compact)
   await gesture(9)
   await gesture(10)
   await hub('menuItemClickEvent', { itemID: display.itemID })
@@ -224,8 +244,9 @@ test('FaceClaw origin signs R1 turns and recovers a silent page socket via a wor
   const text = Array(15).fill('’'.repeat(69)).join('\n')
   send({ t: 'history', why: 'asked', chat: 'thread', turns: [{ user: '', reply: text + '\nlast row' }] })
   await page.waitForFunction(body => window.hud.body === body, text)
-  await gesture(2)
-  await page.waitForFunction(() => window.hud.body === 'last row')
+  await swipe(2, 'last row')
+  await swipe(2, 'last row')
+  await swipe(1, text)
   assert.equal(received.filter(m => m.t === 'bt-start').length, 4)
   assert.equal(received.filter(m => m.t === 'stop').length, 1)
   assert.equal(received.filter(m => m.t === 'reload' || m.t === 'new-chat').length, 0)

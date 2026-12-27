@@ -1,5 +1,21 @@
 # G2 Relay display density enhancement
 
+## Plugin 0.6.14 · FaceClaw swipe feedback
+
+In FaceClaw 0.9.1 the EvenHub text renderer reports a swipe on a fitting page without moving that page. My Relay supplies the missing bounce on FaceClaw. The Even app continues to use its own animation.
+
+The plugin changes the reading position once per swipe and moves only the body. At the first and last pages, an outward swipe moves the text and returns to the same page. The 160 ms motion uses the current text on each frame, so an incoming reply can grow during a swipe. The text travels up to 6 px toward the status line or 10 px toward the spare space below. The 8-, 9- and 15-line presets keep the same resting positions and horizontal margins. The two shorter presets use the original page API to avoid requesting a tall window.
+
+### Renderer check
+
+A Chromium test loaded both versions against the FaceClaw 0.9.1 session and compositor with simulated ring and temple input. Across 152 swipes, 0.6.13 gave no movement at either boundary. Version 0.6.14 moved in both directions and settled at the original position on all three presets. The check covered 130, 180 and 250 ms swipe intervals, including quick reversals. It inspected text draw positions and checked for scrollbar pixels. Actual Bluetooth delivery and perceived motion on the lenses still need a device check.
+
+### Device check
+
+1. Read a reply with at least 31 numbered lines. Try the ring and a temple touchpad. At the first page, swipe toward the beginning. Look for movement and a return to the same first line.
+2. Page forward, swipe beyond the last line, and reverse direction quickly. Each page should settle without a blank frame, an extra scroll step, a repeated row or a bar on the right.
+3. Repeat in Compact A, Compact A Extended and Standard. Switch apps during a bounce and return. The text should be back at its normal height on the same page.
+
 ## Plugin 0.6.7 · Compact A accepted
 
 On December 17, 2026, the tester reported that all G2 and R1 acceptance checks passed. This concludes the display work at Compact A. Keep the nine-row layout as the default and Standard as the eight-row option with a footer. The ten-row and smaller-font experiments remain deferred.
