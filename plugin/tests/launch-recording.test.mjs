@@ -34,10 +34,11 @@ const standardStorage = () => new Map([[DISPLAY_KEY, 'standard']])
 
 async function fixture(t, {
   cache = null, startupResult = 0, microphoneResult = true, storage = new Map(),
-  rejectCompact = false, readOnlyDisplay = false, localStorage,
+  rejectCompact = false, readOnlyDisplay = false, localStorage, faceClaw = false,
 } = {}) {
   let now = 1000
   let nextTimer = 1
+  let lifecycle
   let eventHandler
   let currentPage
   let deferNextStop = false
@@ -190,6 +191,9 @@ async function fixture(t, {
   }
   const context = createContext({
     sdk,
+    getFaceclawExtensions: faceClaw ? () => ({
+      addWindowLifecycleListener(cb) { lifecycle = cb },
+    }) : undefined,
     layout,
     localStorage,
     crypto: globalThis.crypto,
@@ -222,6 +226,7 @@ async function fixture(t, {
   }
   return {
     events, microphones, frames, shutdowns, sockets, display, updates,
+    async focus(type) { lifecycle?.({ type }); await flush() },
     page: () => currentPage,
     items: () => currentPage.listObject[0].itemContainer.itemName,
     deferUpdate() { releaseUpdate = null },
@@ -385,22 +390,27 @@ for (const event of ['blocked', 'lost', 'ended', 'disconnect', 'cancel', 'timeou
   })
 }
 
-async function authenticated(t, storage = new Map(), history = FRESH_HISTORY) {
-  const f = await fixture(t, { storage })
+async function authenticateSocket(f, history = FRESH_HISTORY, perTurn = false) {
+  const index = f.sent('bt-proof').length
   await f.open()
-  const nonce = '2'.repeat(48)
+  const nonce = (index + 2).toString().repeat(48)
   assert.equal(new URL(f.sockets[0].url).searchParams.get('bt'), '1')
   await f.receive({ t: 'bt-challenge', launch: launch(f), nonce })
-  for (let i = 0; !f.sent('bt-proof').length && i < 150; i++) await new Promise(resolve => setTimeout(resolve, 5))
-  const proof = f.sent('bt-proof')[0]
+  for (let i = 0; f.sent('bt-proof').length === index && i < 150; i++) await new Promise(resolve => setTimeout(resolve, 5))
+  const proof = f.sent('bt-proof')[index]
   assert.deepEqual(Object.keys(proof).sort(), ['key', 'proof', 't'])
   const pub = await crypto.subtle.importKey('spki', Buffer.from(proof.key, 'hex'),
     { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])
   assert.equal(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub, Buffer.from(proof.proof, 'hex'),
     new TextEncoder().encode('g2-bt-v1|' + launch(f) + '|' + nonce)), true)
-  await f.receive({ t: 'bt-input', launch: launch(f) })
+  await f.receive({ t: 'bt-input', launch: launch(f), perTurn })
   await f.receive({ t: 'peer', page: true, glasses: true })
   await f.receive(history)
+}
+
+async function authenticated(t, storage = new Map(), history = FRESH_HISTORY, faceClaw = false) {
+  const f = await fixture(t, { storage, faceClaw })
+  await authenticateSocket(f, history, faceClaw)
   assert.equal(f.sent('bt-start').length, 0)
   assert.equal(f.sent('start').length, 0)
   return f
@@ -474,6 +484,10 @@ test('cached history, early taps and duplicate synchronization never arm a micro
   await f.gesture(GESTURE.foregroundEnter)
   await f.gesture(GESTURE.foregroundExit)
   await f.advance(65_000)
+  await f.gesture(GESTURE.tap) // ignore stale inputs until the foreground actually returns
+  assertIdle(f)
+  await f.gesture(GESTURE.foregroundEnter)
+  await f.advance(240)
   assert.deepEqual(f.sent('new-chat'), [{ t: 'new-chat' }])
   assertIdle(f)
   assert.match(f.display.get('status'), /New chat/)
@@ -1474,3 +1488,206 @@ for (const bluetooth of [false, true]) {
     assert.ok(f.updates.every(u => u.containerName !== 'hint'))
   })
 }
+
+async function refocus(f) {
+  const count = f.sent('ping').length
+  await f.focus('focused')
+  assert.equal(f.sent('ping').length, count + 1)
+  await f.receive({ t: 'pong', ts: f.sent('ping').at(-1).ts })
+}
+
+test('FaceClaw switcher without foreground exit discards only unsent audio and redraws past a stalled write', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await f.advance(320)
+  f.deferUpdate()
+  await f.gesture(GESTURE.tap)
+  await f.advance(240)
+  await f.focus('blurred')
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('cancel').length, 1)
+  assert.equal(f.sent('start').length, 1)
+  assert.equal(f.microphones.at(-1).enabled, false)
+  await refocus(f)
+  await f.advance(240)
+  assert.match(f.display.get('status'), /Tap: talk/)
+  await beginRecording(f, false)
+  await f.releaseUpdate()
+  await f.advance(1200)
+  assert.match(f.display.get('status'), /Recording over G2/)
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('stop').length, 1)
+  assert.equal(f.sockets.length, 1)
+  assert.equal(f.sent('new-chat').length, 0)
+})
+
+test('FaceClaw duplicate visibility and foreground events cancel BT once and preserve the next submitted reply', async t => {
+  const f = await authenticated(t, new Map(), FRESH_HISTORY, true)
+  await beginRecording(f, true)
+  await f.focus('hidden')
+  await f.focus('blurred')
+  await f.gesture(GESTURE.foregroundExit)
+  await f.focus('visible')
+  await f.gesture(GESTURE.foregroundEnter)
+  await refocus(f)
+  await f.focus('focused')
+  assert.equal(f.sent('bt-cancel').length, 1)
+  assert.equal(f.sent('ping').length, 1)
+  await beginRecording(f, true, 2)
+  await f.advance(1050)
+  await f.gesture(GESTURE.tap)
+  await f.focus('blurred')
+  await f.receive({ t: 'transcript', text: 'Question' })
+  await f.receive({ t: 'reply', text: 'First words', done: false })
+  await refocus(f)
+  await f.advance(240)
+  assert.match(f.display.get('body'), /First words/)
+  await f.focus('blurred')
+  await f.receive({ t: 'reply', text: 'First words and last words', done: true, chat: 'thread' })
+  await refocus(f)
+  await f.advance(240)
+  assert.match(f.display.get('body'), /last words/)
+  assert.equal(f.sent('bt-cancel').length, 1)
+  assert.equal(f.sent('bt-stop').length, 1)
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('bt-start').at(-1).chat, 'thread')
+  assert.equal(f.sent('new-chat').length + f.sent('reload').length, 0)
+})
+
+test('an unanswered FaceClaw focus probe replaces only the stale socket and signs the resume again', async t => {
+  const f = await authenticated(t, new Map(), FRESH_HISTORY, true)
+  const id = launch(f)
+  await f.focus('blurred')
+  await f.focus('focused')
+  await f.receive({ t: 'pong', ts: -1 })
+  await f.advance(2500)
+  assert.equal(f.sockets.length, 2)
+  assert.equal(launch(f), id)
+  assert.match(f.sockets.at(-1).url, /resume=1$/)
+  await authenticateSocket(f, HISTORY, true)
+  assert.equal(f.sent('bt-proof')[0].key, f.sent('bt-proof')[1].key)
+  assert.equal(f.sent('new-chat').length + f.sent('bt-start').length, 0)
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('bt-start').at(-1).chat, HISTORY.chat)
+  assert.equal(f.microphones.length, 0)
+})
+
+test('a reconnected socket cannot inherit Bluetooth from the old socket', async t => {
+  const f = await authenticated(t)
+  await f.disconnect()
+  await f.advance(1000)
+  await f.ready({ history: FRESH_HISTORY })
+  f.sockets[0].receive({ t: 'bt-input', launch: launch(f) })
+  await beginRecording(f, false)
+  assert.equal(f.sent('start').length, 1)
+  assert.equal(f.sent('bt-start').length, 0)
+})
+
+test('FaceClaw fallback is scoped to one requested turn and can use newly connected buds next time', async t => {
+  const f = await authenticated(t, new Map(), FRESH_HISTORY, true)
+  assert.equal(new URL(f.sockets[0].url).searchParams.get('route'), 'turn')
+  const fallback = turn => f.receive({ t: 'bt-fallback', turn })
+  await f.gesture(GESTURE.tap)
+  await f.gesture(GESTURE.double)
+  await fallback(1)
+  assert.equal(f.microphones.length, 0)
+  await f.gesture(GESTURE.tap)
+  await fallback(1)
+  await fallback(2)
+  await fallback(2)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.advance(1250)
+  assert.equal(f.sent('start').length, 1)
+  assert.match(f.display.get('status'), /Recording over G2/)
+  await f.gesture(GESTURE.double)
+  await beginRecording(f, true, 3)
+  await fallback(3)
+  await f.advance(1000)
+  assert.match(f.display.get('status'), /Recording over BT/)
+  assert.equal(f.microphones.filter(call => call.enabled).length, 1)
+  assert.equal(f.sent('bt-start').length, 3)
+  assert.equal(f.sent('cancel').length, 1)
+})
+
+for (const stalled of ['start', 'page', 'stop']) {
+  test('G2 recovers when ' + stalled + ' never acknowledges, with no submission or automatic retry', async t => {
+    const f = await fixture(t)
+    await f.ready({ history: FRESH_HISTORY })
+    if (stalled === 'start') f.deferMicrophoneStart()
+    await f.gesture(GESTURE.tap)
+    if (stalled !== 'page') await f.receive({ t: 'status', s: 'listening' })
+    if (stalled === 'stop') {
+      await f.advance(1000)
+      f.deferMicrophoneStop()
+      await f.gesture(GESTURE.tap)
+    }
+    await f.advance(16_000)
+    assert.equal(f.sent('cancel').length, 1)
+    assert.equal(f.sent('stop').length, 0)
+    assert.equal(f.sent('start').length, 1)
+    assert.doesNotMatch(f.display.get('status'), /Preparing|Recording/)
+    await beginRecording(f, false)
+    if (stalled === 'start') await f.releaseMicrophoneStart()
+    if (stalled === 'stop') await f.releaseMicrophoneStop()
+    await f.advance(1000)
+    assert.equal(f.microphones.at(-1).enabled, true)
+    assert.match(f.display.get('status'), /Recording over G2/)
+    await f.gesture(GESTURE.tap)
+    assert.equal(f.sent('stop').length, 1)
+  })
+}
+
+test('idle switcher return accepts an immediate tap in the same chat before the pong', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  await f.receive({ ...HISTORY, turns: [{ user: 'First', reply: 'Answer' }] })
+  await f.focus('blurred')
+  await f.focus('focused')
+  await beginRecording(f, false)
+  await f.advance(2600)
+  assert.equal(f.sent('ping').length, 1)
+  assert.equal(f.sockets.length, 1)
+  assert.deepEqual(f.sent('start'), [{ t: 'start', chat: HISTORY.chat }])
+  assert.match(f.display.get('status'), /Recording over G2/)
+  await f.gesture(GESTURE.tap)
+  assert.equal(f.sent('stop').length, 1)
+})
+
+test('focus loss cancels a stalled preparation, ignores late readiness and never submits a stale turn', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  f.deferMicrophoneStart()
+  f.deferMicrophoneStop()
+  await f.gesture(GESTURE.tap)
+  await f.focus('blurred')
+  await refocus(f)
+  await f.receive({ t: 'status', s: 'listening' })
+  await f.advance(240)
+  assert.match(f.display.get('status'), /Tap: talk/)
+  assert.equal(f.sent('cancel').length, 1)
+  await beginRecording(f, false)
+  await f.releaseMicrophoneStart()
+  await f.releaseMicrophoneStop()
+  await f.advance(1200)
+  assert.match(f.display.get('status'), /Recording over G2/)
+  assert.equal(f.sent('stop').length, 0)
+  assert.equal(f.microphones.at(-1).enabled, true)
+})
+
+test('returning to a finished reply keeps the page that was visible while it streamed', async t => {
+  const f = await fixture(t, { faceClaw: true })
+  await f.ready({ history: FRESH_HISTORY })
+  const text = rowNumbers(1, 35)
+  await streamAnswer(f, text)
+  await swipe(f, GESTURE.down)
+  await swipe(f, GESTURE.down)
+  const page = f.display.get('body')
+  await f.focus('blurred')
+  await f.receive({ t: 'reply', text, done: true, chat: 'test' })
+  await refocus(f)
+  await f.advance(500)
+  assert.equal(f.display.get('body'), page)
+  assert.match(f.display.get('status'), /done/)
+  assert.equal(f.sent('new-chat').length, 0)
+  assert.equal(f.sent('cancel').length, 0)
+})

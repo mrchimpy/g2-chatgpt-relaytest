@@ -48,6 +48,19 @@ internal class MicSessions<T : Any> {
     }
 }
 
+// A fixed headset is the original launch-only policy. For a signed FaceClaw
+// client, take one fresh snapshot per start. Do not change route mid-recording.
+internal class TurnInput<T : Any>(private val fixed: T?) {
+    var glasses = false
+        private set
+
+    fun begin(discover: () -> T?): T? {
+        val selected = fixed ?: discover()
+        glasses = selected == null
+        return selected
+    }
+}
+
 // Pure policy kept separate from the Android audio callbacks for hardware-free tests.
 internal object MicPolicy {
     data class Port(val id: Int, val type: Int, val address: String)
@@ -73,6 +86,20 @@ internal object MicPolicy {
         // unambiguous same-profile pair and explicit phone confirmation.
         if (!sink.address.equals(source.address, ignoreCase = true)) return null
         return Pairing(sink, source)
+    }
+
+    // An extra unpaired Android port should not mask the only complete route.
+    // With multiple complete routes, require Android to name the active sink.
+    // Redacted addresses still require a single unambiguous pair.
+    fun selectLive(outputs: List<Port>, inputs: List<Port>, current: Port?): Pairing? {
+        select(outputs, inputs)?.let { return it }
+        val sinks = outputs.filter { headset(it.type) }
+        val sources = inputs.filter { headset(it.type) }
+        if (sinks.any { it.address.isBlank() } || sources.any { it.address.isBlank() }) return null
+        val pairs = sinks.flatMap { sink ->
+            sources.mapNotNull { source -> select(listOf(sink), listOf(source)) }
+        }
+        return pairs.singleOrNull() ?: pairs.singleOrNull { it.sink == current }
     }
 
     // Pass startupMs only before the recorder's first verification.

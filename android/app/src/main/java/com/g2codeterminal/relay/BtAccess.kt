@@ -49,6 +49,9 @@ internal object BtOrigin {
         else -> null
     }
 
+    // Stock, legacy clients and unrecognized origins keep launch-only routing.
+    fun perTurn(scope: String?, route: String?) = scope != null && scope != STOCK && route == "turn"
+
     // A saved key without a scope predates FaceClaw support.
     fun matchesPin(scope: String, storedScope: String?) = scope == (storedScope ?: STOCK)
 }

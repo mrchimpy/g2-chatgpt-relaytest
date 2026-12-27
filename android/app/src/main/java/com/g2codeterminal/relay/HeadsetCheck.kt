@@ -34,13 +34,20 @@ internal fun AudioDeviceInfo.port() = MicPolicy.Port(id, type, address.orEmpty()
 @TargetApi(31)
 internal data class Headset(val sink: AudioDeviceInfo, val source: AudioDeviceInfo, val pair: MicPolicy.Pairing) {
     companion object {
-        fun discover(audio: AudioManager): Headset? {
+        fun discover(audio: AudioManager, liveRouting: Boolean = false): Headset? {
             val outputs = audio.availableCommunicationDevices.filter { it.isSink && MicPolicy.headset(it.type) }
             val inputs = audio.getDevices(AudioManager.GET_DEVICES_INPUTS).filter { it.isSource && MicPolicy.headset(it.type) }
-            val pair = MicPolicy.select(outputs.map { it.port() }, inputs.map { it.port() })
+            val sinks = outputs.map { it.port() }
+            val sources = inputs.map { it.port() }
+            val current = if (liveRouting) runCatching { audio.communicationDevice?.port() }.getOrNull() else null
+            val pair = if (liveRouting) MicPolicy.selectLive(sinks, sources, current) else MicPolicy.select(sinks, sources)
             Log.i(MIC_TAG, "discovery outputs=${outputs.map { profile(it.type) }} " +
-                "inputs=${inputs.map { profile(it.type) }} eligible=${pair != null}")
-            return pair?.let { Headset(outputs.single(), inputs.single(), it) }
+                "inputs=${inputs.map { profile(it.type) }} eligible=${pair != null} " +
+                "activeBT=${current != null && MicPolicy.headset(current.type)}")
+            return pair?.let {
+                Headset(outputs.single { device -> device.id == it.sink.id },
+                    inputs.single { device -> device.id == it.source.id }, it)
+            }
         }
     }
 }

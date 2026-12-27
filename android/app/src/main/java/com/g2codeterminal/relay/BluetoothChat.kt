@@ -15,7 +15,7 @@ import org.json.JSONObject
  * All lifecycle events and recorder deliveries are serialized on this object. */
 @TargetApi(31)
 internal class BluetoothChat(private val audio: AudioManager, private val access: BtAccess) {
-    private class Selection(val owner: WebSocket, val headset: Headset, var lastId: Long = 0)
+    private class Selection(val owner: WebSocket, val input: TurnInput<Headset>, var lastId: Long = 0)
     private class Turn(val owner: WebSocket, val page: WebSocket, val id: Long) {
         lateinit var input: HeadsetCheck
         var lastHeartbeat = SystemClock.elapsedRealtime()
@@ -28,11 +28,12 @@ internal class BluetoothChat(private val audio: AudioManager, private val access
     private var selection: Selection? = null
     private var active: Turn? = null
 
-    @Synchronized fun select(conn: WebSocket, headset: Headset, launch: String) {
+    @Synchronized fun select(conn: WebSocket, headset: Headset?, launch: String) {
         if (!access.enabled || !conn.isOpen) return
         disable()
-        selection = Selection(conn, headset)
-        conn.send(JSONObject().put("t", "bt-input").put("launch", launch).toString())
+        selection = Selection(conn, TurnInput(headset))
+        conn.send(JSONObject().put("t", "bt-input").put("launch", launch)
+            .put("perTurn", headset == null).toString())
     }
 
     @Synchronized fun disable() {
@@ -54,7 +55,10 @@ internal class BluetoothChat(private val audio: AudioManager, private val access
         }
     }
 
-    @Synchronized fun blocksOtherInput(conn: WebSocket) = active != null || selection?.owner === conn
+    @Synchronized fun blocksOtherInput(conn: WebSocket): Boolean {
+        val chosen = selection
+        return active != null || (chosen != null && chosen.owner === conn && !chosen.input.glasses)
+    }
 
     @Synchronized fun recording() = active != null
 
@@ -69,10 +73,21 @@ internal class BluetoothChat(private val audio: AudioManager, private val access
                 return
             }
             chosen.lastId = id
+            val headset = chosen.input.begin {
+                runCatching { Headset.discover(audio, liveRouting = true) }
+                    .onFailure { Log.w(MIC_TAG, "discovery failed ${it.javaClass.simpleName}") }.getOrNull()
+            }
+            if (headset == null) {
+                // No page command or Android capture has started. Only this
+                // turn can opt into the existing G2 path on receipt.
+                Log.i(MIC_TAG, "turn input=G2 no eligible headset")
+                conn.send(JSONObject().put("t", "bt-fallback").put("turn", id).toString())
+                return
+            }
             val turn = Turn(conn, page, id)
             val start = JSONObject().put("t", "start")
             if (msg.has("chat")) start.put("chat", msg.get("chat"))
-            turn.input = HeadsetCheck(audio, chosen.headset, {}, { reason -> ended(turn, reason) },
+            turn.input = HeadsetCheck(audio, headset, {}, { reason -> ended(turn, reason) },
                 allowStartupWait = true, deliver = { packet -> deliver(turn, packet) })
             active = turn
             if (runCatching { page.send(start.toString()) }.isFailure) return abort(turn, "page_send")

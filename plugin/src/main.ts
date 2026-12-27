@@ -48,6 +48,8 @@ const BROKER = `ws://${params.get('broker') ?? '127.0.0.1:8777'}/?role=glasses`
 const launchId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
 let hasConnected = false
 const MAX_TALK_MS = 60_000
+const PREPARE_MS = 15_000
+const BRIDGE_MS = 2_000
 const MIN_TALK_MS = 800
 const TALK_HINT = 'Tap: send · 2 taps: cancel'
 const CACHE_KEY = 'chatrelay.history'
@@ -162,6 +164,8 @@ const st = {
 }
 
 let closingHud = false
+let away = false
+let watchesFocus = false
 // Synchronizing the browser and selecting an input do not authorize a turn.
 // Only a new tap after live history is ready can start one.
 type ChatSetup = 'initial' | 'opening' | 'ready' | 'failed'
@@ -392,16 +396,41 @@ function hintLine(): string {
   }
 }
 
+// Focus changes can leave an SDK call without a completion. A late result
+// must not block later writes or authorize a late send.
+async function acknowledged(operation: () => Promise<boolean>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([operation(), new Promise<boolean>(resolve => {
+      timer = setTimeout(() => resolve(false), BRIDGE_MS)
+    })])
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 const shown = { status: '', body: '', hint: '' }
+let renderEpoch = 0
+function redraw() {
+  // A callback still waiting on the old window no longer owns the renderer.
+  renderEpoch++
+  rendering = false
+  shown.status = shown.body = shown.hint = '\0'
+  render()
+}
 let pageRevision = 0
 let rendering = false
 let dirty = false
 function render() {
   dirty = true
-  if (rendering) return
+  if (rendering || away) return
   rendering = true
+  const epoch = renderEpoch
   void (async () => {
-    while (dirty) {
+    let retries = 0
+    while (dirty && !away && epoch === renderEpoch) {
       dirty = false
       if (st.list) break
       const revision = pageRevision
@@ -418,13 +447,19 @@ function render() {
         if (revision !== pageRevision) break // a menu replaced this page during a BLE update
         if (key === 'hint' && !layout.footer) continue
         if (next[key] === shown[key]) continue
-        shown[key] = next[key]
-        await bridge.textContainerUpgrade(new TextContainerUpgrade({ ...ids, content: next[key] || ' ' }))
+        const ok = await acknowledged(() =>
+          bridge.textContainerUpgrade(new TextContainerUpgrade({ ...ids, content: next[key] || ' ' })))
+        if (epoch !== renderEpoch || away || revision !== pageRevision) break
+        if (ok) shown[key] = next[key]
+        else if (retries++ < 2) dirty = true
       }
       await new Promise(r => setTimeout(r, 120)) // the BLE link is the bottleneck; don't queue updates
     }
+  })().finally(() => {
+    if (epoch !== renderEpoch) return
     rendering = false
-  })()
+    if (dirty && !away) render()
+  })
 }
 
 // --- menu and chat list ------------------------------------------------------
@@ -644,6 +679,10 @@ let btStartedAt = 0
 let btTimer: ReturnType<typeof setInterval> | null = null
 let btDeadline: ReturnType<typeof setTimeout> | null = null
 let chatSocket = false
+// The pairing offer belongs to one socket. The selected input belongs to
+// one recording. A G2 fallback must not permanently turn off a paired offer.
+let btOffered = false
+let perTurn = false
 let useBt = false
 let btTurn = 0
 const IDENTITY_KEY = 'chatrelay.bt-key-v1'
@@ -732,9 +771,53 @@ function testUpdate(event: string) {
   render()
 }
 
+let probeId = 0
+let probeTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearProbe() {
+  if (probeTimer !== null) clearTimeout(probeTimer)
+  probeTimer = null
+}
+
+// The switcher can blur a visible window without sending FOREGROUND_EXIT.
+// Keep the session and submitted replies alive. Never replay a tap on return.
+function loseFocus() {
+  if (closingHud || away) return
+  away = true
+  clearProbe()
+  if (btTest) finishBtTest('ended', true)
+  else if (capturing || pendingStopIntent) void stopTalk(false)
+}
+
+function regainFocus() {
+  if (closingHud || !away) return
+  away = false
+  redraw()
+  const socket = ws
+  if (btTest || !chatSocket || socket?.readyState !== WebSocket.OPEN) return
+  // Probe in the background. A tap never waits for the pong. Only replace a
+  // silent connection, keeping the launch ID for the companion's exit grace.
+  const ts = ++probeId
+  send({ t: 'ping', ts, focus: true })
+  probeTimer = setTimeout(() => {
+    probeTimer = null
+    if (ws !== socket || away || closingHud || socket.readyState !== WebSocket.OPEN) return
+    if (capturing || pendingStopIntent) void stopTalk(false)
+    if (busy()) pageLost()
+    ws = null
+    socket.close()
+    st.ws = 'connecting'
+    st.page = false
+    connect()
+    render()
+  }, 2000)
+}
+
 function connect() {
+  clearProbe()
   liveHistoryReceived = false
-  const socket = new WebSocket(`${BROKER}&bt=1&launch=${launchId}&resume=${hasConnected ? 1 : 0}`)
+  chatSocket = btOffered = perTurn = useBt = false
+  const socket = new WebSocket(`${BROKER}&bt=1&route=turn&launch=${launchId}&resume=${hasConnected ? 1 : 0}`)
   let challenged = false
   ws = socket
   socket.binaryType = 'arraybuffer'
@@ -747,6 +830,7 @@ function connect() {
   }
   socket.onclose = ev => {
     if (ws !== socket || closingHud) return
+    clearProbe()
     if (btTest) return finishBtTest('lost')
     if (chatSetup === 'opening') settleChat(false)
     liveHistoryReceived = false
@@ -763,6 +847,12 @@ function connect() {
   socket.onmessage = ev => {
     if (ws !== socket || socket.readyState !== WebSocket.OPEN || closingHud || typeof ev.data !== 'string') return
     const msg = JSON.parse(ev.data)
+    if (msg.t === 'pong') {
+      if (msg.ts === probeId) clearProbe()
+      return
+    }
+    // A live reply or input acknowledgement also proves the link works.
+    if (msg.t === 'reply' || msg.t === 'status' || msg.t === 'bt-audio') clearProbe()
     if (msg.t === 'bt-check') {
       if (msg.launch === launchId) testUpdate(msg.event)
       return
@@ -776,7 +866,19 @@ function connect() {
       return
     }
     if (msg.t === 'bt-input') {
-      if (challenged && !chatSocket && msg.launch === launchId) useBt = true
+      if (challenged && !chatSocket && msg.launch === launchId) {
+        btOffered = true
+        perTurn = msg.perTurn === true
+      }
+      return
+    }
+    if (msg.t === 'bt-fallback') {
+      // The signed companion can decline BEFORE it starts dictation. Once
+      // either input is active, a route loss always cancels that turn.
+      if (perTurn && useBt && msg.turn === btTurn && capturing && !inputReady && st.phase === 'starting' && st.live) {
+        useBt = false
+        void startGlasses(st.live)
+      }
       return
     }
     if (msg.t === 'bt-audio' || msg.t === 'bt-abort') return liveAudio(msg)
@@ -934,15 +1036,16 @@ function interruptCapture() {
   const wasCapturing = capturing
   clearCapture()
   pendingStopIntent = null
-  if (wasCapturing && !useBt) void bridge.audioControl(false)
+  if (wasCapturing && !useBt) void acknowledged(() => bridge.audioControl(false))
 }
 
 async function startTalk() {
-  if (!startupReady || btTest || closingHud || st.list || busy() || capturing) return
+  if (!startupReady || btTest || closingHud || away || st.list || busy() || capturing) return
   if (st.ws !== 'open' || ws?.readyState !== WebSocket.OPEN || !st.page) return render()
   if (chatSetup !== 'ready' || !liveHistoryReceived || st.chat === undefined) return render()
 
   capturing = true
+  useBt = btOffered
   inputReady = false
   st.phase = 'starting'
   st.live = { user: '', reply: '', done: false }
@@ -954,8 +1057,6 @@ async function startTalk() {
   showLatestTurn()
   render()
   const turn = st.live
-  const start = useBt ? { t: 'bt-start', turn: ++btTurn } : { t: 'start' }
-  send({ ...start, chat: st.chat })
 
   // Bound the whole recording, including microphone startup.
   captureLimit = setTimeout(() => {
@@ -963,22 +1064,25 @@ async function startTalk() {
   }, MAX_TALK_MS)
   talkTimer = setInterval(() => {
     if (!capturing || st.live !== turn) return
-    if (useBt) {
-      if ((!inputReady || st.phase === 'starting') && performance.now() - captureStartedAt >= 15_000) {
-        void stopTalk(false)
-        return flash('BT mic unavailable · Cancelled', 4000)
-      }
-      send({ t: 'bt-alive', turn: btTurn })
+    if ((!inputReady || st.phase === 'starting') && performance.now() - captureStartedAt >= PREPARE_MS) {
+      void stopTalk(false)
+      return flash(useBt ? 'BT mic unavailable · Cancelled' : 'Dictation timed out · Tap to retry', 4000)
     }
+    if (useBt) send({ t: 'bt-alive', turn: btTurn })
     render()
   }, 500)
-  if (useBt) return
+  if (useBt) send({ t: 'bt-start', turn: ++btTurn, chat: st.chat })
+  else await startGlasses(turn)
+}
 
+async function startGlasses(turn: Turn) {
+  st.talkStartedAt = performance.now()
+  send({ t: 'start', chat: st.chat })
   const ok = await bridge.audioControl(true, AudioInputSource.Glasses).catch(() => false)
   // An older async mic request cannot stop a newer turn or rearm a cancelled one.
-  if (st.live !== turn && capturing) return
+  if (st.live !== turn && capturing && !useBt) return
   if (!capturing || st.live !== turn) {
-    if (ok) void bridge.audioControl(false)
+    if (ok) void acknowledged(() => bridge.audioControl(false))
     return
   }
   if (!ok) {
@@ -994,21 +1098,21 @@ async function startTalk() {
 }
 
 async function stopTalk(submit: boolean) {
-  if (!capturing) {
-    // A double tap can still cancel a pending send during SDK shutdown.
-    if (!submit && pendingStopIntent) pendingStopIntent.sendIt = false
-    return
-  }
+  // A focus loss or double tap can still revoke a send during SDK shutdown.
+  // Cancel immediately even if the host never acknowledges the mic close.
+  if (!capturing && (submit || !pendingStopIntent)) return
   const live = st.live
   const end = performance.now()
   // A send tap can reach us before a throttled timeout. Check both paths.
   const expired = end - captureStartedAt >= MAX_TALK_MS
-  const tooShort = !inputReady || (useBt && st.phase !== 'listening') || end - st.talkStartedAt < MIN_TALK_MS
+  const tooShort = !inputReady || st.phase !== 'listening' || end - st.talkStartedAt < MIN_TALK_MS
   const intent = { sendIt: submit && !expired && !tooShort }
+  const needsClose = capturing && !useBt
   pendingStopIntent = intent
   clearCapture()
-  if (!useBt) {
-    try { await bridge.audioControl(false) } catch { intent.sendIt = false }
+  if (needsClose) {
+    const closed = acknowledged(() => bridge.audioControl(false))
+    if (intent.sendIt && !await closed) intent.sendIt = false
   }
   if (pendingStopIntent !== intent) return
   pendingStopIntent = null
@@ -1026,6 +1130,7 @@ async function stopTalk(submit: boolean) {
     st.phase = 'idle'
     if (expired) flash('Recording timed out · Cancelled', 4000)
     else if (submit && tooShort) flash('Too short · Cancelled', 2500)
+    else if (submit) flash('Mic did not close · Cancelled', 3000)
   }
   render()
 }
@@ -1059,8 +1164,32 @@ async function closeHudImmediately() {
   flash('Could not close HUD · Try again', 3000)
 }
 
+// FaceClaw also emits hidden/visible on screen changes. Only focused means
+// the app owns input again. Stock hosts keep using the regular SDK events.
+type WindowEvents = { addWindowLifecycleListener?: (cb: (event: { type: string }) => void) => void }
+try {
+  const host = (globalThis as { getFaceclawExtensions?: () => WindowEvents }).getFaceclawExtensions?.()
+  if (host?.addWindowLifecycleListener) {
+    host.addWindowLifecycleListener(({ type }) => {
+      if (type === 'blurred' || type === 'hidden') loseFocus()
+      else if (type === 'focused') regainFocus()
+    })
+    watchesFocus = true
+  }
+} catch {
+  // The SDK foreground events still work without optional extensions.
+}
+
 bridge.onEvenHubEvent(event => {
   if (closingHud) return
+  const system = eventTypeOf(event.sysEvent)
+  if (system === OsEventTypeList.FOREGROUND_EXIT_EVENT || system === OsEventTypeList.SYSTEM_EXIT_EVENT ||
+      system === OsEventTypeList.ABNORMAL_EXIT_EVENT) return loseFocus()
+  if (system === OsEventTypeList.FOREGROUND_ENTER_EVENT) {
+    if (!watchesFocus) regainFocus()
+    return
+  }
+  if (away) return
   if (btTest && !st.list) {
     if (event.audioEvent) return
     const type = eventTypeOf(event.sysEvent) ?? eventTypeOf(event.textEvent)
@@ -1100,11 +1229,6 @@ bridge.onEvenHubEvent(event => {
       } else if (st.phase === 'waiting' || st.phase === 'replying') {
         flash('Wait for reply · Stuck? Menu > Refresh', 4000)
       } else void startTalk()
-      return
-    case OsEventTypeList.FOREGROUND_EXIT_EVENT:
-    case OsEventTypeList.SYSTEM_EXIT_EVENT:
-    case OsEventTypeList.ABNORMAL_EXIT_EVENT:
-      if (talking) void stopTalk(false)
       return
     case OsEventTypeList.SCROLL_BOTTOM_EVENT:
       return scroll(1)

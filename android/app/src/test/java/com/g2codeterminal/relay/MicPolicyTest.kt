@@ -41,6 +41,45 @@ class MicPolicyTest {
         assertNull(MicPolicy.select(listOf(out), listOf(input, input.copy(id = 5))))
     }
 
+    @Test fun discoveryIsPerTapOnlyForNegotiatedFaceClawClients() {
+        val scope = BtOrigin.scope("https://org.example.relay.evenhub.invalid")
+        assertTrue(BtOrigin.perTurn(scope, "turn"))
+        assertFalse(BtOrigin.perTurn(BtOrigin.STOCK, "turn"))
+        assertFalse(BtOrigin.perTurn(null, "turn"))
+        assertFalse(BtOrigin.perTurn(scope, null))
+        assertFalse(BtOrigin.perTurn(scope, "unknown"))
+        val fixed = TurnInput(pair)
+        assertEquals(pair, fixed.begin { error("should keep the launch selection") })
+        assertFalse(fixed.glasses)
+        val live = TurnInput<MicPolicy.Pairing>(null)
+        assertFalse(live.glasses)
+        var snapshots = 0
+        assertNull(live.begin { snapshots++; null })
+        assertTrue(live.glasses)
+        assertEquals(pair, live.begin { snapshots++; pair })
+        assertFalse(live.glasses)
+        assertNull(live.begin { snapshots++; null })
+        assertTrue(live.glasses)
+        assertEquals(3, snapshots)
+    }
+
+    @Test fun liveRoutingMatchesCompleteHeadsetsWithoutGuessingBetweenDevices() {
+        val extra = out.copy(id = 27, address = "other")
+        val otherInput = input.copy(id = 28, address = "other")
+        val sinks = listOf(extra, out)
+        val sources = listOf(otherInput, phone, input)
+        assertEquals(pair, MicPolicy.selectLive(sinks, listOf(input, phone), null))
+        assertEquals(pair, MicPolicy.selectLive(listOf(out), sources, phone))
+        assertEquals(pair, MicPolicy.selectLive(sinks, sources, out))
+        assertEquals(MicPolicy.Pairing(extra, otherInput), MicPolicy.selectLive(sinks, sources, extra))
+        assertNull(MicPolicy.selectLive(sinks, sources, null))
+        assertNull(MicPolicy.selectLive(sinks, sources, phone))
+        assertNull(MicPolicy.selectLive(sinks, listOf(input, input.copy(id = 2)), out))
+        assertNull(MicPolicy.selectLive(sinks, listOf(input.copy(address = "")), out))
+        assertNull(MicPolicy.selectLive(listOf(out), listOf(otherInput), out))
+        assertNull(MicPolicy.selectLive(listOf(out), listOf(phone), out))
+    }
+
     private fun ok(
         output: Port? = out, routed: List<Port> = listOf(input), config: Port? = input,
         mics: List<Mic> = listOf(Mic(input.id, input.type)), silent: Boolean = false,
@@ -111,7 +150,7 @@ class MicPolicyTest {
         assertFalse(ok(routed = listOf(input.copy(type = TYPE_BUILTIN_MIC))))
     }
 
-    @Test fun everyFreshChatDiscoversOnceButAReconnectDoesNot() {
+    @Test fun aReconnectIsDistinctFromAFreshLaunch() {
         val sessions = MicSessions<Any>()
         assertEquals(Mode.CHAT, sessions.open("a", false, true).mode)
         assertEquals(Mode.RESUME, sessions.open("a", false, true).mode)

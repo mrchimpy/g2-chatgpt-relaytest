@@ -35,6 +35,9 @@ test('FaceClaw origin signs the launch and routes distinct R1 taps through the b
   await page.addInitScript(() => {
     window.hud = {}
     window.micCalls = 0
+    window.getFaceclawExtensions = () => ({
+      addWindowLifecycleListener(fn) { window.lifecycle = type => fn({ type }) },
+    })
     window.flutter_inappwebview = {
       async callHandler(name, payload) {
         const { method, data } = JSON.parse(payload)
@@ -70,7 +73,8 @@ test('FaceClaw origin signs the launch and routes distinct R1 taps through the b
     { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])
   assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, Buffer.from(proof.proof, 'hex'),
     Buffer.from('g2-bt-v1|' + launch + '|' + nonce)))
-  send({ t: 'bt-input', launch })
+  assert.equal(new URL(request.url, origin).searchParams.get('route'), 'turn')
+  send({ t: 'bt-input', launch, perTurn: true })
   send({ t: 'peer', page: true, glasses: true })
   await waitFor('get-history')
   send({ t: 'history', chat: null, title: 'ChatGPT', turns: [], why: 'asked' })
@@ -88,7 +92,14 @@ test('FaceClaw origin signs the launch and routes distinct R1 taps through the b
     await page.waitForFunction(() => window.hud.status?.includes('Recording over BT'))
     await sleep(900)
     await gesture(10)
-    await gesture(turn === 1 ? 3 : 0)
+    if (turn === 1) {
+      await page.evaluate(() => window.lifecycle('blurred'))
+      await waitFor('bt-cancel')
+      await page.evaluate(() => window.lifecycle('focused'))
+      const ping = await waitFor('ping')
+      assert.equal(ping.focus, true)
+      send({ t: 'pong', ts: ping.ts })
+    } else await gesture(0)
     await waitFor(turn === 1 ? 'bt-cancel' : 'bt-stop')
   }
   assert.deepEqual(received.filter(m => /^(bt-)?(start|stop|cancel)$/.test(m.t)).map(m => [m.t, m.turn]),

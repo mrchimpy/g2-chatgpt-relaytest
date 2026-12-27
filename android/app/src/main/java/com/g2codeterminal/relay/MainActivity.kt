@@ -134,8 +134,9 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Use earbuds for My Relay?")
             .setMessage("Allow microphone access, then open only My Relay in FaceClaw or Even within 90 seconds. " +
-                "To switch hosts, turn BT off and pair again. With plugin 0.6.9, tap to record, tap again to send " +
-                "or double-tap to cancel. Verified headset audio goes to your " +
+                "To switch hosts, turn BT off and pair again. With plugin 0.6.10, tap to record, tap again to send " +
+                "or double-tap to cancel. BT on means paired. FaceClaw checks for a headset on each recording tap. " +
+                "Verified headset audio goes to your " +
                 "ChatGPT session. Without a headset the glasses record. Android may briefly switch to the phone mic if " +
                 "the route changes. Tap BT on to disable and forget this pairing.")
             .setNegativeButton("Cancel", null)
