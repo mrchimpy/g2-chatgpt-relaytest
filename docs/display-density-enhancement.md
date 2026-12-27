@@ -8,9 +8,13 @@ The plugin changes the reading position once per swipe and moves only the body. 
 
 ### Renderer check
 
-A Chromium test loaded both versions against the FaceClaw 0.9.1 session and compositor with simulated ring and temple input. Across 152 swipes, 0.6.13 gave no movement at either boundary. Version 0.6.14 moved in both directions and settled at the original position on all three presets. The check covered 130, 180 and 250 ms swipe intervals, including quick reversals. It inspected text draw positions and checked for scrollbar pixels. Actual Bluetooth delivery and perceived motion on the lenses still need a device check.
+A Chromium test loaded both versions against the FaceClaw 0.9.1 session and compositor with simulated ring and temple input. Across 152 swipes, 0.6.13 gave no movement at either boundary. Version 0.6.14 moved in both directions and settled at the original position on all three presets. The check covered 130, 180 and 250 ms swipe intervals, including quick reversals. It inspected text draw positions and checked for scrollbar pixels.
 
-### Device check
+### Hardware acceptance
+
+On December 27, 2026, the wearer confirmed that the swipe bounce in [My Relay 0.6.14](https://github.com/mrchimpy/g2-chatgpt-relaytest/commit/973e4da10ac334a38f604e7895d5bf40e5a8eec8) worked on the G2 across all three presets — Standard (8 lines), Compact A (9 lines) and Compact A Extended (15 lines).
+
+### Regression check
 
 1. Read a reply with at least 31 numbered lines. Try the ring and a temple touchpad. At the first page, swipe toward the beginning. Look for movement and a return to the same first line.
 2. Page forward, swipe beyond the last line, and reverse direction quickly. Each page should settle without a blank frame, an extra scroll step, a repeated row or a bar on the right.
